@@ -1,528 +1,216 @@
 # CUDA-Accelerated LiDAR PointPillars Preprocessing
 
-This project implements a C++/CUDA LiDAR preprocessing pipeline for PointPillars-style 3D object detection. It includes a CPU reference implementation, CUDA baseline kernels, correctness tests, stage-wise wrapper-level benchmarks, and profiling-oriented optimization planning.
+A C++17/CUDA implementation of the LiDAR point-cloud-to-BEV preprocessing pipeline for PointPillars-style 3D object detection. Rather than treating GPU acceleration as an isolated kernel exercise, this project investigates the full systems bottleneck path—progressing from a standalone CPU reference and modular CUDA kernel wrappers to a profiling-guided, GPU-resident pipeline with reusable device workspaces.
 
-The project is developed with an emphasis on correctness, benchmark transparency, and pipeline-level bottleneck analysis. The neural network part of PointPillars is intentionally not included yet; the focus is the preprocessing path from KITTI point clouds to BEV pseudo-image tensors.
+> **Project Scope (`v1.0`)**: This repository focuses strictly on the geometric and data-parallel preprocessing path from raw KITTI Velodyne `.bin` point clouds to dense Bird's-Eye-View (BEV) pseudo-image tensors (`[9, 496, 432]`). Learned neural network components (the Pillar Feature Network linear/max-pooling layers and the 2D CNN detection backbone) are intentionally excluded; BEV construction uses deterministic channel-wise mean pooling so every stage can be numerically validated end-to-end against the CPU baseline.
 
-## Highlights
+---
 
-- End-to-end LiDAR preprocessing pipeline from KITTI `.bin` point clouds to BEV pseudo-image.
-- CPU reference implementation for range filtering, pillarization, fixed-size pillar storage, 9D feature generation, and BEV construction.
-- CUDA baseline implementation for each preprocessing stage, validated against the CPU baseline.
-- Correctness tests for CPU and CUDA range filtering, pillar coordinates, scatter, storage, feature generation, and BEV output.
-- Stage-wise wrapper-level benchmark on an RTX 4060 Laptop GPU, with explicit discussion of allocation, transfer, synchronization, host output allocation, and copy-back overhead.
-- Detailed CUDA timing breakdown that separates wrapper-level costs from measured kernel/GPU execution time.
-- GPU-resident CUDA pipeline prototypes that keep intermediate tensors on device and reduce CPU/GPU round trips.
+## Performance Highlights
 
-## Performance Summary
+Evaluated on an **NVIDIA GeForce RTX 4060 Laptop GPU** using a 120,000-point KITTI frame (`17,353` in-range points, `16,645` non-empty pillars, `max_pillars = 20000`):
 
-Measured on a local NVIDIA GeForce RTX 4060 Laptop GPU:
+| Implementation Tier | End-to-End Latency | Speedup vs. Modular CUDA | Key Architectural Characteristic |
+| --- | ---: | ---: | --- |
+| **CPU Reference** | `39.36 ms` | — | Single-threaded C++17 baseline (`std::unordered_map` scatter + contiguous tensor buffers) |
+| **CUDA Modular Wrappers (V4)** | `62.09 ms` | `1.00x` | Independent per-stage wrappers owning `cudaMalloc`/`cudaFree`, H2D/D2H transfers, and host `std::vector` materialization |
+| **CUDA GPU-Resident Pipeline (V4)** | `3.70 ms` | `16.79x` | End-to-end device-resident intermediates; eliminates inter-stage CPU/GPU round trips |
+| **CUDA Workspace Pipeline (V4)** | **`0.485 ms`** | **`128.07x`** *(7.79x vs. V4)* | Pre-allocated reusable device workspace across frames + elided redundant feature-buffer `cudaMemset` |
 
-- Modular CUDA V4 wrapper latency: `62.09 ms`
-- GPU-resident V4 pipeline latency: `3.70 ms`
-- Pipeline-level latency reduction: `16.79x`
-- Workspace V4 repeated-call latency: `0.485 ms`
-- Workspace V4 speedup over normal GPU-resident V4: `7.79x`
-- Full-frame V4 BEV validation: max absolute difference `3.8147e-06` vs CPU baseline
-- 10-frame synthetic benchmark: `3.65 ms` average GPU-resident V4 latency, `8.24x` average speedup over modular CUDA V4
-- Nsight Systems: DtoH timeline share reduced from `51.6%` in modular V4 to `1.9%` in GPU-resident V4; workspace benchmark profile shows `2.7%` DtoH with remaining cost mostly in H2D and memset.
+### Key Takeaways & Validation Summary
 
-Workspace V4 latency is measured as repeated preprocessing calls after workspace creation. Workspace setup and destruction are lifecycle costs and are not included in the steady-state per-frame latency.
+- **Why Naive GPU Wrappers Lost to CPU**: Fine-grained timing (`benchmark_cuda_timing`) and Nsight Systems profiling revealed that CUDA kernels accounted for **only `0.6%`** of the modular GPU timeline (e.g., `0.057 ms` kernel time vs. `30.17 ms` wrapper latency in feature generation), with `99.4%` spent in intermediate H2D/D2H copies and host output allocation.
+- **Data-Movement Elimination**: Keeping intermediate buffers on the GPU in Pipeline V4 cut Device-to-Host (`DtoH`) timeline share from **`51.6%` to `1.9%`**, reducing single-call latency from `62.09 ms` to `3.70 ms`.
+- **Sub-Millisecond Steady-State Execution**: Pre-allocating all 17 device buffers in `CudaPreprocessWorkspace` and removing unnecessary full-tensor `d_features` zeroing brought steady-state per-frame latency down to **`0.485 ms`** (20-run average, **`~81x` faster** than the `39.36 ms` CPU baseline).
+- **Numerical Accuracy**: Full-frame debug validation (`validate_cuda_pipelinev4_kitti`) copies all `1,928,448` (`9 × 496 × 432`) BEV values back to host memory and verifies a maximum absolute difference of **`3.8147e-06`** against the CPU reference (tolerance `1e-3`).
+- **Workload Scaling**: Across a 10-frame synthetic workload gradient (`60k → 150k` points, `3.2k → 17.5k` pillars), GPU-resident Pipeline V4 maintains stable latency (`3.65 ms` avg, `3.39–4.01 ms` range), achieving an **`8.24x` average speedup** (up to **`13.53x`** at 150k points) over modular CUDA wrappers.
 
-## Current Pipeline
+### Measurement Boundaries
 
-```text
-KITTI .bin
-  -> readKittiBin
-  -> std::vector<PointXYZI>
-  -> cpuRangeFilter
-  -> filtered points
-  -> computePillarCoord
-  -> pillar coordinates
-  -> cpuPillarScatter
-  -> unique pillars and point_to_pillar mapping
-  -> cpuBuildPillarPointStorage
-  -> fixed per-pillar point buffers
-  -> cpuGeneratePillarFeatures
-  -> 9D per-point pillar features
-  -> cpuBuildBevPseudoImage
-  -> dense [C, H, W] BEV pseudo-image
-  -> point count summary
-```
+To keep performance claims transparent and reproducible:
+1. **GPU-Resident Output Retention**: In production 3D detection pipelines, the preprocessed BEV tensor is consumed directly on GPU by a downstream backbone (e.g., TensorRT). Accordingly, the `V3`, `V4`, and `Workspace V4` benchmark paths keep the feature and BEV tensors in device memory and copy back only compact validation summaries (`filtered_count`, `num_pillars`, `stored_points`). Host-visible BEV export is isolated in `cudaPreprocessPipelineV4Debug`.
+2. **Workspace Lifecycle Accounting**: The `0.485 ms` Workspace V4 figure measures steady-state per-frame latency across repeated calls after `createCudaPreprocessWorkspace`. One-time workspace allocation and `destroyCudaPreprocessWorkspace` cleanup are treated as lifecycle costs outside the per-frame loop.
 
-The CUDA side follows the same logical preprocessing order:
+---
+
+## Pipeline Architecture & Operator Design
+
+### End-to-End Dataflow
 
 ```text
-KITTI .bin
-  -> readKittiBin
-  -> cudaRangeFilterPrefixSum
-  -> cudaComputePillarCoords
-  -> cudaPillarScatter
-  -> cudaBuildPillarPointStorage
-  -> cudaGeneratePillarFeatures
-  -> cudaBuildBevPseudoImage
-  -> CPU/CUDA count and timing summary
+KITTI .bin Point Cloud  [N × 4 float32: x, y, z, intensity]
+   │
+   ▼  1. Range Filtering
+Filtered Points         [M × PointXYZI]                     x ∈ [0, 69.12), y ∈ [-39.68, 39.68), z ∈ [-3, 1)
+   │
+   ▼  2. Pillar Coordinate Mapping
+Grid Coordinates        [M × PillarCoord (x, y)]            432 × 496 BEV grid (0.16 m × 0.16 m voxels)
+   │
+   ▼  3. Pillar Scatter (Grouping)
+Unique Active Pillars   [P × PillarInfo] + [M] index map    P ≤ max_pillars, deduplicated via grid table
+   │
+   ▼  4. Fixed-Size Pillar Point Storage
+Dense Pillar Buffer     [P, 100, PointXYZI]                 Truncated/zero-padded to max_points_per_pillar = 100
+   │
+   ▼  5. 9D Pillar Feature Generation
+Pillar Feature Tensor   [P, 100, 9]                         (x, y, z, i, Δx_mean, Δy_mean, Δz_mean, Δx_center, Δy_center)
+   │
+   ▼  6. BEV Pseudo-Image Scatter
+Dense BEV Tensor        [9, 496, 432]                       Contiguous [C, H, W] layout, channel-wise pillar mean
 ```
 
-## KITTI Point Format
+### Default Configuration (`include/config.hpp`)
 
-KITTI Velodyne `.bin` files store point clouds as a flat binary array of `float32` values:
+| Parameter | Default Value | Notes |
+| --- | --- | --- |
+| Point Cloud Range (`x`, `y`, `z`) | `[0.0, 69.12)`, `[-39.68, 39.68)`, `[-3.0, 1.0)` m | Exclusive upper bounds prevent out-of-range grid indices |
+| Pillar Voxel Size (`voxel_x`, `voxel_y`, `voxel_z`) | `0.16 m`, `0.16 m`, `4.0 m` | Produces a `432 × 496` (`grid_x × grid_y`) BEV grid |
+| `max_points_per_pillar` | `100` | Excess points per pillar are truncated; unfilled slots are zero-padded |
+| `max_pillars` | `12000` (`20000` in full-frame benchmarks) | Raised to `20000` in benchmarks so CPU and CUDA pillar counts match without capacity clipping |
 
-```text
-x y z intensity x y z intensity ...
-```
+### Stage-by-Stage CPU vs. CUDA Implementation
 
-Each point is represented as:
+1. **Range Filtering (`cpu_range_filter.cpp` / `cuda_range_filter.cu`)**
+   - **CPU**: Sequential scan appending in-range `PointXYZI` elements to `std::vector`.
+   - **CUDA**: Implements two variants—an **atomic compaction** kernel (`atomicAdd` on a global counter, unordered output) and an **order-preserving stream compaction** path (`markValidKernel` → `thrust::exclusive_scan` → `scatterValidKernel`). The prefix-sum variant preserves deterministic input ordering and is used throughout the main benchmarks and GPU-resident pipelines.
 
-```cpp
-struct PointXYZI {
-    float x;
-    float y;
-    float z;
-    float intensity;
-};
-```
+2. **Pillar Coordinate Mapping (`cpu_pillar.cpp` / `cuda_pillar_coord.cu`)**
+   - Computes discrete BEV indices `pillar_x = floorf((x - min_x) / voxel_x)` and `pillar_y = floorf((y - min_y) / voxel_y)`.
+   - Maps `1 CUDA thread → 1 filtered point` with direct coalesced writes (`M` inputs → `M` coordinates, no atomics required).
 
-## Default Range Filter
+3. **Pillar Scatter (`cpu_pillar_scatter.cpp` / `cuda_pillar_scatter.cu`)**
+   - **CPU**: Hashes `key = pillar_y * grid_x + pillar_x` via `std::unordered_map<int, int>` to assign sequential pillar indices.
+   - **CUDA**: Uses a dense BEV lookup table `d_key_to_pillar[grid_y * grid_x]` initialized to `-1` with a 3-state synchronization protocol:
+     - `atomicCAS(&key_to_pillar[key], -1, -2)` claims exclusive ownership of a newly touched grid cell (`-2` = reservation in progress).
+     - The winning thread allocates `pillar_index = atomicAdd(num_pillars, 1)`, initializes `pillars[pillar_index]`, issues `__threadfence()`, and publishes the index via `atomicExch`.
+     - Concurrent threads hitting `-2` spin-wait (`atomicAdd(..., 0)`) until the valid index is published, then increment `pillars[pillar_index].point_count` via `atomicAdd`.
 
-The current CPU range filter keeps points inside the following region:
+4. **Fixed-Size Pillar Point Storage (`cpu_pillar_storage.cpp` / `cuda_pillar_storage.cu`)**
+   - Packs variable-length point groups into a flat `[max_pillars * max_points_per_pillar]` buffer indexed by `pillar_index * max_points_per_pillar + offset`.
+   - Each CUDA thread reserves a slot via `offset = atomicAdd(&raw_point_count[pillar_index], 1)`. Only threads with `offset < max_points_per_pillar` write the point and increment `pillar_point_count[pillar_index]`, matching CPU truncation semantics.
 
-```text
-x: [0.0, 69.12)
-y: [-39.68, 39.68)
-z: [-3.0, 1.0)
-```
+5. **9D Pillar Feature Generation (`cpu_feature.cpp` / `cuda_feature.cu`)**
+   - Generates a `[num_pillars, max_points_per_pillar, 9]` feature tensor encoding raw `(x, y, z, intensity)`, offsets to the pillar's arithmetic point mean `(x - mean_x, y - mean_y, z - mean_z)`, and offsets to the geometric voxel center `(x - center_x, y - center_y)`.
+   - Executed as a two-kernel sequence: `ComputePillarMeanKernel` (`1 thread → 1 pillar` reducing stored points) followed by `GeneratePillarFeatureKernel` (`1 thread → 1 (pillar, point_offset)` slot).
 
-The upper bound is exclusive so that later pillar coordinate computation does not produce out-of-range grid indices.
+6. **BEV Pseudo-Image Construction (`cpu_bev.cpp` / `cuda_bev.cu`)**
+   - Scatters sparse pillar features into a dense `[9, 496, 432]` (`[C, H, W]`) tensor indexed by `(channel * height + y) * width + x`.
+   - Because Pillar Scatter guarantees unique coordinates per active pillar, `BuildBevPseudoImageKernel` maps `1 thread → 1 (pillar_index, channel)` pair and writes the channel mean directly to global memory with zero atomic contention.
 
-## CPU Pillar Coordinates
+---
 
-The current CPU pillar utilities map filtered points from continuous metric coordinates into discrete BEV grid coordinates:
+## Optimization Journey & Experimental Analysis
 
-```text
-pillar_x = floor((x - min_x) / voxel_x)
-pillar_y = floor((y - min_y) / voxel_y)
-```
+All single-frame experiments below use the same 120,000-point KITTI frame (`17,353` filtered points, `16,645` pillars, `1,928,448` BEV elements) on an NVIDIA GeForce RTX 4060 Laptop GPU after CUDA context warmup.
 
-With the default KITTI/PointPillars-style settings:
+### 1. Baseline Diagnosis: Why Modular CUDA Wrappers Were Slower Than CPU
 
-```text
-x range: 0.0 to 69.12, voxel_x: 0.16 -> grid_x = 432
-y range: -39.68 to 39.68, voxel_y: 0.16 -> grid_y = 496
-```
+In the initial modular design (`include/cuda_preprocess.cuh`), each stage was wrapped as a self-contained C++ function taking and returning `std::vector`-backed host structures. While early stages beat the CPU, the end-to-end wrapper pipeline was slower (`50.62 ms` vs. `39.36 ms`):
 
-## CPU Pillar Scatter
+| Stage | CPU Baseline (`ms`) | CUDA Modular Wrapper (`ms`) |
+| --- | ---: | ---: |
+| Range Filter | 1.555 | 0.623 |
+| Pillar Coord | *(fused in scatter)* | 0.192 |
+| Pillar Scatter | 3.731 | 0.319 |
+| Pillar Storage | 7.634 | 9.972 |
+| Pillar Feature (9D) | 21.416 | 29.062 |
+| BEV Construction | 5.024 | 10.453 |
+| **Total** | **39.361** | **50.620** |
 
-The CPU scatter step groups filtered points by their pillar coordinates. A 2D pillar coordinate is converted into a 1D key:
+### 2. Wrapper-Level Timing Breakdown (`benchmark_cuda_timing`)
 
-```text
-key = pillar_y * grid_x + pillar_x
-```
+Instrumenting the modular wrappers with fine-grained host/device timers exposed the root cause—kernel execution took well under `0.2 ms` across the entire pipeline, whereas host vector allocation/zero-initialization, PCIe round trips, and per-stage `cudaFree` calls dominated latency:
 
-The CPU implementation uses an `std::unordered_map` to map each pillar key to a unique pillar index. It returns:
+| Stage | Total Wrapper (`ms`) | H2D (`ms`) | Kernel / GPU (`ms`) | Host Alloc (`ms`) | D2H (`ms`) | `cudaFree` (`ms`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Range Filter** | 0.855 | 0.127 | `0.045` *(flag 0.010 + scan 0.029 + scatter 0.006)* | 0.020 | 0.066 | 0.154 |
+| **Pillar Storage** | 8.390 | 0.058 | **`0.016`** | 4.867 | 2.655 | 0.687 |
+| **Pillar Feature** | 30.168 | 2.721 | **`0.057`** *(mean 0.013 + feat 0.044)* | **19.523** | 6.225 | 1.486 |
+| **BEV Pseudo-Image** | 9.220 | 5.750 | **`0.032`** | 1.004 | 0.822 | 1.351 |
 
-```text
-pillars         unique non-empty pillars with point counts
-point_to_pillar per-point mapping into the pillars array
-```
+In the 9D feature stage alone (`16,645 × 100 × 9 = 14,980,500` floats, `~57.1 MB`), the two CUDA kernels completed in **`0.057 ms`**, while materializing the host `std::vector<float>` and copying it over PCIe consumed **`25.75 ms`**.
 
-## CPU Pillar Point Storage
+### 3. Progressive GPU-Resident Pipeline Fusion (`V1 → V4`)
 
-The CPU storage step uses the scatter result to place points into a fixed-size per-pillar buffer:
+To eliminate intermediate host materialization, `cudaPreprocessPipelineV1` through `V4` progressively fused stages onto a single GPU-resident execution path:
 
-```text
-pillar_points[pillar_index][point_offset]
-```
+| Pipeline Version | Fused GPU-Resident Stages | Modular Wrapper (`ms`) | GPU-Resident (`ms`) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| **Pipeline V1** | Range Filter + Coord + Scatter | 0.983 | 0.624 | `1.58x` |
+| **Pipeline V2** | V1 + Pillar Point Storage | 12.133 | 1.635 | `7.42x` |
+| **Pipeline V3** | V2 + 9D Pillar Features *(GPU-resident)* | 44.212 | 4.105 | `10.77x` |
+| **Pipeline V4** | V3 + BEV Pseudo-Image *(GPU-resident)* | 62.091 | **3.698** | **`16.79x`** |
 
-The implementation stores this logical 2D layout in a 1D contiguous vector:
+### 4. Reusable Pre-Allocated Workspace (`Workspace V4`)
 
-```text
-index = pillar_index * max_points_per_pillar + point_offset
-```
+Although `Pipeline V4` removed intermediate PCIe traffic, each call still executed 17 `cudaMalloc`/`cudaFree` pairs and zeroed the entire `d_features` buffer (`max_pillars × 100 × 9` floats). `CudaPreprocessWorkspace` hoists all allocations out of the per-frame path and removes the `d_features` `cudaMemset` (safe because `BuildBevPseudoImageKernel` strictly iterates over `[0, pillar_point_count[p])` written by the current frame):
 
-It also tracks:
+| Metric (20-Repeat Steady-State Average) | Per-Call Pipeline V4 | Workspace Pipeline V4 |
+| --- | ---: | ---: |
+| **Average Latency** | `3.775 ms` | **`0.485 ms`** |
+| Filtered / Pillars / Stored Points | `17353 / 16645 / 17353` | `17353 / 16645 / 17353` |
+| **Speedup** | `1.00x` | **`7.79x`** |
 
-```text
-pillar_point_count actual number of stored points per pillar
-pillar_coords       BEV coordinate for each pillar
-num_pillar          number of unique pillars
-```
+### 5. Nsight Systems GPU Timeline Verification
 
-If more than `max_points_per_pillar` points fall into the same pillar, extra points are truncated.
+Captured over 5 repeated iterations on the RTX 4060 Laptop GPU (`profile_cuda_modular_v4`, `profile_cuda_pipeline_v4`, and `benchmark_cuda_workspace_v4`):
 
-## CPU Pillar Features
+| Profile Target | Kernel Share | Memory Op Share | HtoD Share | DtoH Share | Primary Bottleneck Shift |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **CUDA Modular V4** | `0.6%` | `99.4%` | `47.0%` | `51.6%` | Dominated by per-stage H2D/D2H copies and host memory churn |
+| **CUDA Pipeline V4** | `21.7%` | `78.3%` | `34.4%` | `1.9%` | Intermediate D2H eliminated; per-call `cudaMalloc` and `cudaMemset` remain |
+| **CUDA Workspace V4** | `25.6%` | `74.4%` | `48.7%` | `2.7%` | Dynamic allocations removed; remaining memory time is input H2D + per-frame grid/BEV `cudaMemset` |
 
-The CPU feature step converts stored `PointXYZI` values into a fixed 9D feature tensor:
+### 6. Multi-Frame Synthetic Workload Gradient (`benchmark_multi_frame`)
 
-```text
-[num_pillars, max_points_per_pillar, feature_dim]
-```
+`make_data.py` generates a deterministic 10-frame workload gradient (`data/synthetic/000000.bin` to `000009.bin`) scaling total points (`60k → 150k`), in-range ratio (`35% → 80%`), and clustered point density (`10% → 55%`):
 
-The current feature dimension is:
+| Frame | Input Points | Filtered | Active Pillars | CPU Full (`ms`) | CUDA Modular V4 (`ms`) | CUDA Pipeline V4 (`ms`) | Speedup vs. Modular |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `000000.bin` | 60,000 | 21,000 | 3,263 | 12.675 | 14.255 | 3.389 | `4.21x` |
+| `000001.bin` | 70,000 | 28,000 | 4,337 | 15.362 | 17.254 | 3.463 | `4.98x` |
+| `000002.bin` | 80,000 | 36,000 | 5,560 | 19.326 | 20.481 | 3.448 | `5.94x` |
+| `000003.bin` | 90,000 | 45,000 | 6,963 | 21.196 | 22.027 | 3.560 | `6.19x` |
+| `000004.bin` | 100,000 | 55,000 | 8,470 | 24.291 | 25.947 | 3.601 | `7.21x` |
+| `000005.bin` | 110,000 | 66,000 | 10,133 | 29.235 | 29.960 | 3.659 | `8.19x` |
+| `000006.bin` | 120,000 | 78,000 | 11,928 | 34.295 | 35.062 | 3.663 | `9.57x` |
+| `000007.bin` | 130,000 | 91,000 | 13,758 | 39.543 | 39.411 | 3.773 | `10.45x` |
+| `000008.bin` | 140,000 | 105,000 | 15,527 | 52.334 | 47.964 | 3.941 | `12.17x` |
+| `000009.bin` | 150,000 | 120,000 | 17,460 | 56.027 | 54.226 | 4.007 | `13.53x` |
+| **Average** | **105,000** | **64,500** | **9,740** | **30.428** | **30.659** | **3.650** | **`8.24x`** |
 
-```text
-0: x
-1: y
-2: z
-3: intensity
-4: x - mean_x
-5: y - mean_y
-6: z - mean_z
-7: x - pillar_center_x
-8: y - pillar_center_y
-```
+---
 
-The tensor is stored as a 1D contiguous vector:
+## Getting Started
 
-```text
-index = (pillar_index * max_points_per_pillar + point_offset) * feature_dim + feature_index
-```
+### Prerequisites
 
-Padding positions remain zero.
+- **OS**: Linux
+- **Build System**: CMake `>= 3.16`
+- **Compilers**: C++17 host compiler (`g++` / `clang++`) and NVIDIA CUDA Toolkit (`nvcc` + bundled Thrust; configured with `CMAKE_CUDA_ARCHITECTURES "native"`)
+- **Optional**: Python 3 (standard library only, for `make_data.py` synthetic point-cloud generation) and NVIDIA Nsight Systems (`nsys`, for timeline profiling)
 
-## CPU BEV Pseudo-Image
-
-The CPU BEV step scatters sparse pillar features into a dense pseudo-image:
-
-```text
-[channels, height, width]
-```
-
-For the current simplified baseline, each BEV cell stores the mean feature value over the points inside that pillar:
-
-```text
-bev[channel][pillar_y][pillar_x] =
-    mean(features[pillar_index][point_offset][channel])
-```
-
-The dense tensor is stored as a 1D vector:
-
-```text
-index = (channel * height + y) * width + x
-```
-
-With the default settings, the BEV shape is:
-
-```text
-[9, 496, 432]
-```
-
-Empty cells remain zero.
-
-## CUDA Range Filter
-
-The first CUDA preprocessing kernels implement range filtering on GPU.
-
-The atomic-compaction version uses:
-
-```text
-one CUDA thread -> one input point
-```
-
-Each valid point uses:
-
-```text
-atomicAdd(output_count, 1)
-```
-
-to reserve a unique output slot before writing into the filtered point buffer.
-
-This version is intentionally simple:
-
-```text
-input points on GPU
-  -> rangeFilterAtomicKernel
-  -> filtered points on GPU
-  -> copy filtered count and points back to CPU
-```
-
-The first correctness check compares only filtered counts:
-
-```text
-CPU filtered count == CUDA filtered count
-```
-
-The atomic version may not preserve the exact same output ordering as the CPU `push_back` baseline, so strict point-by-point order comparison is left for a later validation step.
-
-The prefix-sum compact version uses:
-
-```text
-valid flags -> exclusive scan -> scatter
-```
-
-This computes each valid point's output position from a prefix sum instead of using a shared atomic counter. It preserves input order, so the test compares both count and point values against the CPU baseline.
-
-## CUDA Pillar Coordinates
-
-The CUDA pillar-coordinate kernel maps each filtered point to its BEV grid coordinate:
-
-```text
-one CUDA thread -> one input point -> one PillarCoord
-```
-
-Unlike range filtering, this stage has a fixed-size output:
-
-```text
-N input points -> N output coordinates
-```
-
-So it does not need atomic operations or prefix-sum compaction. Each thread writes directly to `coords[idx]`.
-
-## CUDA Pillar Scatter
-
-The CUDA pillar-scatter kernel groups point coordinates into unique non-empty pillars:
-
-```text
-many PillarCoord values -> unique pillars + point_to_pillar
-```
-
-The first CUDA scatter version uses a dense BEV grid table:
-
-```text
-key = coord.y * grid_x + coord.x
-key_to_pillar[key] = pillar_index
-```
-
-It uses `atomicCAS` to create each unique pillar once and `atomicAdd` to count points inside each pillar. The test validates semantic output instead of pillar creation order, because CUDA thread scheduling can create pillars in a different order than the CPU baseline.
-
-## CUDA Pillar Storage
-
-The CUDA pillar-storage kernel writes points into a fixed per-pillar layout:
-
-```text
-pillar_points[pillar_index][point_offset]
-```
-
-The implementation stores this as a flat contiguous array:
-
-```text
-index = pillar_index * max_points_per_pillar + point_offset
-```
-
-Each CUDA thread processes one point. It uses one atomic counter to reserve a raw offset inside the pillar, then only saves points whose offset is smaller than `max_points_per_pillar`. A second count records how many points were actually stored, matching the CPU storage semantics.
-
-## CUDA Pillar Features
-
-The CUDA feature stage converts stored pillar points into the same 9D feature layout as the CPU baseline:
-
-```text
-[num_pillars, max_points_per_pillar, 9]
-```
-
-The 9D feature layout is:
-
-```text
-x, y, z, intensity,
-x - mean_x, y - mean_y, z - mean_z,
-x - center_x, y - center_y
-```
-
-The first CUDA version uses two kernels: one kernel computes per-pillar mean values, and a second kernel writes the 9D feature vector for each valid pillar point. Padding positions remain zero.
-
-## CUDA BEV Pseudo-Image
-
-The CUDA BEV stage scatters sparse pillar features into a dense pseudo-image:
-
-```text
-[num_pillars, max_points_per_pillar, feature_dim]
-  -> [feature_dim, grid_y, grid_x]
-```
-
-The current simplified BEV stage averages each pillar's point features per channel, then writes the result into:
-
-```text
-bev[channel][pillar_y][pillar_x]
-```
-
-Because pillar scatter already produces unique pillar coordinates, the first CUDA BEV version does not need atomics. Each CUDA thread handles one `(pillar_index, channel)` pair.
-
-## Build
-
-From the project root:
+### Build
 
 ```bash
 cmake -S . -B build
-cmake --build build
+cmake --build build -j
 ```
 
-This creates:
+### Run Unit & Integration Tests
 
-```text
-build/pointpillars_preprocess
-build/test_cpu_range_filter
-build/test_cpu_pillar
-build/test_cpu_pillar_scatter
-build/test_cpu_pillar_storage
-build/test_cpu_feature
-build/test_cpu_bev
-build/test_cuda_range_filter
-build/test_cuda_range_filter_prefix
-build/test_cuda_pillar_coord
-build/test_cuda_pillar_scatter
-build/test_cuda_pillar_storage
-build/test_cuda_feature
-build/test_cuda_bev
-build/test_cuda_pipelinev1
-build/test_cuda_pipelinev2
-build/test_cuda_pipelinev3
-build/test_cuda_pipelinev4
-build/test_cuda_workspace_v4
-build/benchmark
-build/benchmark_cuda_timing
-build/benchmark_cuda_pipelinev1
-build/benchmark_cuda_pipelinev2
-build/benchmark_cuda_pipelinev3
-build/benchmark_cuda_pipelinev4
-build/benchmark_cuda_workspace_v4
-build/benchmark_multi_frame
-build/profile_cuda_modular_v4
-build/profile_cuda_pipeline_v4
-build/validate_cuda_pipelinev4_kitti
-```
-
-## Run
-
-Run the program with a KITTI-style `.bin` file:
+All unit tests use deterministic synthetic point clouds and require no external dataset files. If run in an environment without a visible CUDA device, CUDA test binaries gracefully skip and exit with code `0`.
 
 ```bash
-./build/pointpillars_preprocess data/000000.bin
-```
-
-Example output:
-
-```text
-Loaded Points: 120000
-Filtered Points: 37920
-```
-
-The exact filtered count depends on the input point cloud.
-
-Run the benchmark with a KITTI-style `.bin` file:
-
-```bash
-./build/benchmark data/000000.bin
-```
-
-Run the detailed CUDA timing breakdown:
-
-```bash
-./build/benchmark_cuda_timing data/000000.bin
-```
-
-Run the GPU-resident pipeline benchmarks:
-
-```bash
-./build/benchmark_cuda_pipelinev1 data/000000.bin
-./build/benchmark_cuda_pipelinev2 data/000000.bin
-./build/benchmark_cuda_pipelinev3 data/000000.bin
-./build/benchmark_cuda_pipelinev4 data/000000.bin
-./build/benchmark_cuda_workspace_v4 data/000000.bin
-```
-
-Run full-frame V4 correctness validation:
-
-```bash
-./build/validate_cuda_pipelinev4_kitti data/000000.bin
-```
-
-Generate synthetic KITTI-format multi-frame data:
-
-```bash
-python3 make_data.py
-```
-
-This writes gradient test frames to:
-
-```text
-data/synthetic/
-```
-
-Run the multi-frame benchmark:
-
-```bash
-./build/benchmark_multi_frame data/synthetic
-```
-
-Run Nsight Systems profile targets:
-
-```bash
-mkdir -p results/nsight
-nsys profile -o results/nsight/profile_cuda_modular_v4 ./build/profile_cuda_modular_v4 data/000000.bin 5
-nsys profile -o results/nsight/profile_cuda_pipeline_v4 ./build/profile_cuda_pipeline_v4 data/000000.bin 5
-nsys profile -o results/nsight/benchmark_cuda_workspace_v4 ./build/benchmark_cuda_workspace_v4 data/000000.bin
-```
-
-The synthetic frames are designed as a controlled workload gradient rather than a real KITTI replacement. The generator increases total point count, in-range point ratio, and clustered in-range density across 10 frames:
-
-| Frame | Total Points | In-range Ratio | Clustered In-range Ratio |
-| --- | ---: | ---: | ---: |
-| `000000.bin` | 60000 | 0.35 | 0.10 |
-| `000001.bin` | 70000 | 0.40 | 0.15 |
-| `000002.bin` | 80000 | 0.45 | 0.20 |
-| `000003.bin` | 90000 | 0.50 | 0.25 |
-| `000004.bin` | 100000 | 0.55 | 0.30 |
-| `000005.bin` | 110000 | 0.60 | 0.35 |
-| `000006.bin` | 120000 | 0.65 | 0.40 |
-| `000007.bin` | 130000 | 0.70 | 0.45 |
-| `000008.bin` | 140000 | 0.75 | 0.50 |
-| `000009.bin` | 150000 | 0.80 | 0.55 |
-
-This synthetic set is useful for validating benchmark stability and latency aggregation under gradually increasing preprocessing load. Real KITTI multi-frame evaluation is still the better final benchmark for reporting dataset-level performance.
-
-## Tests
-
-The current test targets use hand-written points instead of reading KITTI files.
-
-`test_cpu_range_filter` verifies in-range points, out-of-range points, and exclusive upper-bound behavior such as `x == max_x`.
-
-`test_cpu_pillar` verifies default grid dimensions and point-to-pillar coordinate mapping.
-
-`test_cpu_pillar_scatter` verifies pillar key generation, unique pillar grouping, point counts, and per-point pillar indices.
-
-`test_cpu_pillar_storage` verifies fixed-layout indexing, stored point positions, and `max_points_per_pillar` truncation.
-
-`test_cpu_feature` verifies feature indexing, 9D feature values, and zero padding.
-
-`test_cpu_bev` verifies BEV indexing, mean aggregation into BEV cells, and zero-valued empty cells.
-
-`test_cuda_range_filter` verifies that the CUDA atomic range filter returns the same filtered count as the CPU range filter.
-
-`test_cuda_range_filter_prefix` verifies that the CUDA prefix-sum range filter matches CPU filtered count and output order.
-
-`test_cuda_pillar_coord` verifies that CUDA pillar-coordinate computation matches the CPU coordinate baseline.
-
-`test_cuda_pillar_scatter` verifies unique pillar grouping, point counts, and per-point pillar mappings for CUDA scatter.
-
-`test_cuda_pillar_storage` verifies fixed-layout CUDA point storage and `max_points_per_pillar` truncation.
-
-`test_cuda_feature` verifies CUDA 9D pillar feature values and zero padding against the CPU feature baseline.
-
-`test_cuda_bev` verifies CUDA BEV pseudo-image values and empty cells against the CPU BEV baseline.
-
-`test_cuda_pipelinev1` verifies the GPU-resident range-filter, coordinate, and scatter pipeline summary against CPU filtered and pillar counts.
-
-`test_cuda_pipelinev2` verifies the GPU-resident pipeline after adding pillar storage, including filtered count, pillar count, and stored point count.
-
-`test_cuda_pipelinev3` verifies that the GPU-resident pipeline can extend through pillar feature generation while preserving the filtered count, pillar count, and stored point count. The full feature tensor is intentionally not copied back in the pipeline benchmark path.
-
-`test_cuda_pipelinev4` uses a small deterministic point cloud and a debug V4 path that copies BEV output back to CPU, then compares the full BEV pseudo-image against the CPU baseline.
-
-`test_cuda_workspace_v4` verifies that the reusable workspace V4 path produces the same filtered count, pillar count, and stored point count as the normal V4 pipeline on a small deterministic point cloud.
-
-`validate_cuda_pipelinev4_kitti` runs the same V4 debug validation on a full KITTI-style frame. This tool is intended for manual correctness validation because it depends on local point cloud data and copies the full BEV output back to host memory.
-
-The CUDA tests have been validated on a local NVIDIA GeForce RTX 4060 Laptop GPU. The tests still handle environments without a visible CUDA device by printing a skip message and exiting successfully.
-
-Build and run:
-
-```bash
-cmake --build build
+# CPU stage unit tests
 ./build/test_cpu_range_filter
 ./build/test_cpu_pillar
 ./build/test_cpu_pillar_scatter
 ./build/test_cpu_pillar_storage
 ./build/test_cpu_feature
 ./build/test_cpu_bev
+
+# CUDA operator unit tests (validated against CPU reference)
 ./build/test_cuda_range_filter
 ./build/test_cuda_range_filter_prefix
 ./build/test_cuda_pillar_coord
@@ -530,477 +218,97 @@ cmake --build build
 ./build/test_cuda_pillar_storage
 ./build/test_cuda_feature
 ./build/test_cuda_bev
+
+# GPU-resident pipeline & workspace integration tests
 ./build/test_cuda_pipelinev1
 ./build/test_cuda_pipelinev2
 ./build/test_cuda_pipelinev3
 ./build/test_cuda_pipelinev4
 ./build/test_cuda_workspace_v4
+```
+
+To run full-frame numerical BEV validation on a KITTI `.bin` point cloud (`float32 x, y, z, intensity`):
+
+```bash
+./build/validate_cuda_pipelinev4_kitti data/000000.bin
+```
+
+### Run Benchmarks & Profiling
+
+```bash
+# 1. Stage-wise CPU vs. modular CUDA wrapper latency & timing breakdown
 ./build/benchmark data/000000.bin
 ./build/benchmark_cuda_timing data/000000.bin
+
+# 2. Progressive GPU-resident pipelines (V1-V4) & reusable Workspace V4
 ./build/benchmark_cuda_pipelinev1 data/000000.bin
 ./build/benchmark_cuda_pipelinev2 data/000000.bin
 ./build/benchmark_cuda_pipelinev3 data/000000.bin
 ./build/benchmark_cuda_pipelinev4 data/000000.bin
-./build/benchmark_cuda_workspace_v4 data/000000.bin
-./build/benchmark_multi_frame data/synthetic
-./build/validate_cuda_pipelinev4_kitti data/000000.bin
-```
+./build/benchmark_cuda_workspace_v4 data/000000.bin 20
 
-Expected output:
-
-```text
-test_cpu_range_filter passed
-test_cpu_pillar passed
-test_cpu_pillar_scatter passed
-test_cpu_pillar_storage passed
-test_cpu_feature passed
-test_cpu_bev passed
-test_cuda_range_filter passed
-test_cuda_range_filter_prefix passed
-test_cuda_pillar_coord passed
-test_cuda_pillar_scatter passed
-test_cuda_pillar_storage passed
-test_cuda_feature passed
-test_cuda_bev passed
-test_cuda_pipeline passed
-test_cuda_pipelinev2 passed
-test_cuda_pipelinev3 passed
-test_cuda_pipelinev4 passed
-test_cuda_workspace_v4 passed
-validate_cuda_pipelinev4_kitti passed
-```
-
-## Benchmark: Stage-wise Wrapper-level Latency
-
-The benchmark currently compares the CPU preprocessing pipeline with the CUDA preprocessing pipeline on one KITTI-style frame. It uses `pillar.max_pillars = 20000` in the benchmark path so the CPU and CUDA pillar counts can match on the tested frame.
-
-The current benchmark reports stage-wise C++ wrapper-level latency. Each CUDA stage may include `cudaMalloc`, H2D copies, kernel execution, synchronization, D2H copies, host output allocation, and `cudaFree`. Therefore, this table is intended to expose pipeline-level overhead rather than pure kernel latency. The benchmark also runs a small CUDA warmup before timing to avoid counting first-use CUDA context initialization.
-
-Example result on a local NVIDIA GeForce RTX 4060 Laptop GPU:
-
-```text
-Input points: 120000
-Filtered points: CPU 17353, CUDA 17353
-Pillars: CPU 16645, CUDA 16645
-BEV size: CPU 1928448, CUDA 1928448
-```
-
-| Stage | CPU ms | CUDA wrapper ms |
-| --- | ---: | ---: |
-| Range filter | 1.55536 | 0.622642 |
-| Pillar coord | included in scatter path | 0.192323 |
-| Scatter | 3.73143 | 0.318826 |
-| Storage | 7.63388 | 9.97151 |
-| Feature | 21.4164 | 29.0623 |
-| BEV | 5.02407 | 10.4525 |
-| Total | 39.3611 | 50.6201 |
-
-In this run, the early CUDA stages are faster than the CPU baseline, while the full CUDA wrapper-level pipeline is still slower overall. A likely reason is that the current implementation is intentionally modular: each stage owns its own memory allocation, transfer, kernel launch, copy-back, host output construction, and cleanup. The later stages also move larger intermediate buffers between CPU and GPU. The next optimization step is to keep the whole preprocessing pipeline GPU-resident and use CUDA events to separate kernel time from memory-management and transfer time.
-
-## CUDA Timing Breakdown
-
-After the first end-to-end benchmark, the CUDA benchmark was split into finer timing sections. The goal was to check whether the slower wrapper-level stages were slow because of the CUDA kernels themselves, or because of allocation, host-device transfers, device-host transfers, and CPU-side output buffer creation.
-
-The detailed timing tool is:
-
-```text
-build/benchmark_cuda_timing
-```
-
-It currently breaks down:
-
-```text
-range filter
-pillar storage
-pillar feature generation
-BEV pseudo-image generation
-```
-
-Example result on the same local NVIDIA GeForce RTX 4060 Laptop GPU:
-
-| Stage | Wrapper ms | H2D ms | Kernel / GPU ms | Host output alloc ms | D2H ms | Free ms | Notes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Range filter | 0.854504 | 0.127122 | flag 0.010304, scan 0.028672, scatter 0.006336 | 0.019655 | count 0.012071, points 0.0542 | 0.153998 | prefix-sum compaction |
-| Pillar storage | 8.38971 | 0.057832 | 0.016288 | 4.86727 | 2.65549 | 0.686507 | atomicAdd per point |
-| Pillar feature | 30.1683 | 2.72125 | mean 0.013024, feature 0.044032 | 19.5231 | 6.22539 | 1.48574 | mean kernel + feature kernel |
-| BEV | 9.2195 | 5.74984 | 0.03152 | 1.00435 | 0.821527 | 1.35062 | dense output write |
-
-This suggests that the current CUDA kernels are probably not the main bottleneck in these measured stages. The larger cost appears to come from the modular wrapper design: every stage copies intermediate results back to CPU, creates host output vectors, and owns its own temporary device allocations. In particular, feature generation spends about `0.057 ms` in its two CUDA kernels, while the wrapper-level time is about `30.168 ms`. The next project step is therefore to build a GPU-resident preprocessing pipeline, where intermediate tensors stay on GPU and only final debug or benchmark values are copied back.
-
-The project can now be viewed as a staged profiling path:
-
-```text
-V0 CPU pipeline
-V1 CUDA modular wrapper pipeline
-V2 CUDA wrapper breakdown: allocation / H2D / kernel / D2H / free
-V3/V4 CUDA GPU-resident pipeline
-```
-
-## GPU-resident Pipeline Benchmarks
-
-The GPU-resident pipeline prototypes test the main optimization suggested by the timing breakdown: keep intermediate preprocessing tensors on the GPU and copy back only compact summary values needed for validation.
-
-Pipeline V1 fuses:
-
-```text
-range filter -> pillar coordinate -> pillar scatter
-```
-
-Pipeline V2 extends V1 with:
-
-```text
-pillar storage
-```
-
-Pipeline V3 extends V2 with:
-
-```text
-pillar feature generation
-```
-
-Pipeline V4 extends V3 with:
-
-```text
-BEV pseudo-image generation
-```
-
-The pipeline benchmarks are validated against CPU reference summary counts before comparing latency. V3 and V4 intentionally keep large intermediate tensors on the GPU: V3 skips full feature D2H copy-back, and V4 skips both full feature and BEV D2H copy-back. Therefore, these speedups compare GPU-resident preprocessing latency against modular CUDA wrapper latency, not full host-visible output export latency.
-
-For correctness, V4 also has a separate debug validation path. The benchmark path keeps BEV on GPU, while the debug path copies the BEV pseudo-image back to CPU and compares it against the CPU BEV baseline on both a small deterministic input and an optional full KITTI-style frame.
-
-Summary on one KITTI-style frame:
-
-| Pipeline | Stages Included | CUDA modular ms | GPU-resident ms | Speedup |
-| --- | --- | ---: | ---: | ---: |
-| V1 | range + coord + scatter | 0.983315 | 0.623737 | 1.57649x |
-| V2 | + storage | 12.1325 | 1.63467 | 7.42194x |
-| V3 | + feature | 44.2121 | 4.10545 | 10.7691x |
-| V4 | + BEV | 62.091 | 3.69822 | 16.7895x |
-
-### Workspace V4
-
-The first V4 pipeline still allocates and frees its temporary device buffers inside each call. `cudaPreprocessPipelineV4Workspace` moves those buffers into a reusable workspace so repeated preprocessing calls can reuse the same device memory:
-
-```text
-createCudaPreprocessWorkspace
-  -> cudaPreprocessPipelineV4Workspace repeated N times
-  -> destroyCudaPreprocessWorkspace
-```
-
-This does not change the logical preprocessing result. It changes the lifetime of temporary buffers such as input points, filtered points, pillar metadata, pillar storage, feature tensors, and BEV output.
-
-Result on the same KITTI-style frame, averaged over 20 repeats:
-
-| Metric | Normal Pipeline V4 | Workspace Pipeline V4 |
-| --- | ---: | ---: |
-| Average latency | 3.77505 ms | 0.48483 ms |
-| Filtered count | 17353 | 17353 |
-| Pillars | 16645 | 16645 |
-| Stored points | 17353 | 17353 |
-| Speedup | - | 7.78635x |
-
-This result suggests that repeated `cudaMalloc`/`cudaFree` and broad temporary-buffer initialization were still significant in the normal GPU-resident path. After moving allocations into a reusable workspace and removing unnecessary feature-tensor memset, the repeated-call V4 path drops below 0.5 ms on this frame. This benchmark still keeps feature and BEV tensors on GPU, so it measures GPU-resident preprocessing latency rather than full host-visible BEV export latency.
-
-The reported workspace latency is the steady-state repeated-call cost after `createCudaPreprocessWorkspace` has already allocated the device buffers. Workspace creation and destruction are treated as lifecycle costs outside the per-frame timing loop.
-
-### Pipeline V1
-
-V1 compares the modular CUDA wrappers:
-
-```text
-cudaRangeFilterPrefixSum
-cudaComputePillarCoords
-cudaPillarScatter
-```
-
-against:
-
-```text
-cudaPreprocessPipelineV1
-```
-
-Result on the same KITTI-style frame:
-
-| Metric | CUDA modular V1 | CUDA pipeline V1 |
-| --- | ---: | ---: |
-| Total latency | 0.983315 ms | 0.623737 ms |
-| Filtered count | 17353 | 17353 |
-| Pillars | 16645 | 16645 |
-| Speedup | - | 1.57649x |
-
-### Pipeline V2
-
-V2 compares the modular CUDA wrappers:
-
-```text
-cudaRangeFilterPrefixSum
-cudaComputePillarCoords
-cudaPillarScatter
-cudaBuildPillarPointStorage
-```
-
-against:
-
-```text
-cudaPreprocessPipelineV2
-```
-
-Result on the same KITTI-style frame:
-
-| Metric | CUDA modular V2 | CUDA pipeline V2 |
-| --- | ---: | ---: |
-| Total latency | 12.1325 ms | 1.63467 ms |
-| Filtered count | 17353 | 17353 |
-| Pillars | 16645 | 16645 |
-| Stored points | 17353 | 17353 |
-| Speedup | - | 7.42194x |
-
-The much larger V2 gain is consistent with the earlier timing breakdown: the storage kernel itself is inexpensive, while the modular storage wrapper spends most of its time in host output allocation and device-host transfer. Keeping storage inside the GPU-resident pipeline removes that large intermediate round trip.
-
-### Pipeline V3
-
-V3 compares the modular CUDA wrappers:
-
-```text
-cudaRangeFilterPrefixSum
-cudaComputePillarCoords
-cudaPillarScatter
-cudaBuildPillarPointStorage
-cudaGeneratePillarFeatures
-```
-
-against:
-
-```text
-cudaPreprocessPipelineV3
-```
-
-Result on the same KITTI-style frame:
-
-| Metric | CUDA modular V3 | CUDA pipeline V3 |
-| --- | ---: | ---: |
-| Total latency | 44.2121 ms | 4.10545 ms |
-| Filtered count | 17353 | 17353 |
-| Pillars | 16645 | 16645 |
-| Stored points | 17353 | 17353 |
-| Feature values | 14980500 | skipped copy-back |
-| Speedup | - | 10.7691x |
-
-The modular feature wrapper still materializes the full feature tensor on the CPU, while the V3 pipeline keeps that tensor on GPU. This makes the benchmark useful for measuring GPU-resident preprocessing latency, but it is not claiming that the full feature tensor has been exported to host memory.
-
-### Pipeline V4
-
-V4 compares the modular CUDA wrappers:
-
-```text
-cudaRangeFilterPrefixSum
-cudaComputePillarCoords
-cudaPillarScatter
-cudaBuildPillarPointStorage
-cudaGeneratePillarFeatures
-cudaBuildBevPseudoImage
-```
-
-against:
-
-```text
-cudaPreprocessPipelineV4
-```
-
-Result on the same KITTI-style frame:
-
-| Metric | CUDA modular V4 | CUDA pipeline V4 |
-| --- | ---: | ---: |
-| Total latency | 62.091 ms | 3.69822 ms |
-| Filtered count | 17353 | 17353 |
-| Pillars | 16645 | 16645 |
-| Stored points | 17353 | 17353 |
-| Feature values | 14980500 | skipped copy-back |
-| BEV values | 1928448 | skipped copy-back |
-| Speedup | - | 16.7895x |
-
-V4 completes the current GPU-resident preprocessing path from KITTI points to BEV pseudo-image generation. The benchmark keeps both the feature tensor and BEV pseudo-image on the device, which removes the large intermediate CPU/GPU round trips present in the modular CUDA wrappers.
-
-The separate full-frame V4 debug validation copies the complete BEV pseudo-image back to CPU and compares it against the CPU BEV baseline:
-
-```text
-Loaded points: 120000
-CPU filtered count: 17353
-CUDA filtered count: 17353
-CPU pillars: 16645
-CUDA pillars: 16645
-CPU stored points: 17353
-CUDA stored points: 17353
-BEV values: 1928448
-Max abs diff: 3.8147e-06
-Tolerance: 0.001
-validate_cuda_pipelinev4_kitti passed
-```
-
-This keeps the performance benchmark and correctness validation separate: the benchmark path measures GPU-resident latency without full BEV export, while the debug validation path proves that the generated BEV values match the CPU baseline within floating-point tolerance.
-
-### Synthetic Multi-frame Benchmark
-
-A synthetic KITTI-format 10-frame gradient set is generated by `make_data.py` under `data/synthetic/`. This is a controlled workload test, not a replacement for real KITTI multi-frame evaluation. The gradient increases total points, in-range points, and pillar density across frames while keeping the number of unique pillars below the current `max_pillars = 20000` benchmark capacity.
-
-Run:
-
-```bash
+# 3. Synthetic 10-frame workload gradient benchmark
 python3 make_data.py
-cmake --build build --target benchmark_multi_frame
-./build/benchmark_multi_frame ./data/synthetic
+./build/benchmark_multi_frame data/synthetic
+
+# 4. Nsight Systems timeline capture
+mkdir -p results/nsight
+nsys profile -o results/nsight/profile_cuda_modular_v4 ./build/profile_cuda_modular_v4 data/000000.bin 5
+nsys profile -o results/nsight/profile_cuda_pipeline_v4 ./build/profile_cuda_pipeline_v4 data/000000.bin 5
+nsys profile -o results/nsight/benchmark_cuda_workspace_v4 ./build/benchmark_cuda_workspace_v4 data/000000.bin 20
 ```
 
-Synthetic workload gradient result on the same local NVIDIA GeForce RTX 4060 Laptop GPU:
+---
 
-| Frame | Points | Filtered | Pillars | CPU Full ms | CUDA Modular V4 ms | CUDA Pipeline V4 ms | Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `000000.bin` | 60000 | 21000 | 3263 | 12.6746 | 14.2545 | 3.38861 | 4.20659x |
-| `000001.bin` | 70000 | 28000 | 4337 | 15.3616 | 17.2542 | 3.46318 | 4.9822x |
-| `000002.bin` | 80000 | 36000 | 5560 | 19.3257 | 20.4814 | 3.44754 | 5.94087x |
-| `000003.bin` | 90000 | 45000 | 6963 | 21.1955 | 22.0269 | 3.56 | 6.18732x |
-| `000004.bin` | 100000 | 55000 | 8470 | 24.2914 | 25.9473 | 3.60094 | 7.20569x |
-| `000005.bin` | 110000 | 66000 | 10133 | 29.235 | 29.9599 | 3.65932 | 8.18729x |
-| `000006.bin` | 120000 | 78000 | 11928 | 34.2948 | 35.0616 | 3.6629 | 9.57209x |
-| `000007.bin` | 130000 | 91000 | 13758 | 39.5433 | 39.4106 | 3.77305 | 10.4453x |
-| `000008.bin` | 140000 | 105000 | 15527 | 52.3337 | 47.9643 | 3.94112 | 12.1702x |
-| `000009.bin` | 150000 | 120000 | 17460 | 56.0272 | 54.2256 | 4.00711 | 13.5323x |
-
-Summary:
-
-| Pipeline | Avg ms | Min ms | Max ms |
-| --- | ---: | ---: | ---: |
-| CPU full | 30.4283 | 12.6746 | 56.0272 |
-| CUDA modular V4 | 30.6586 | 14.2545 | 54.2256 |
-| CUDA pipeline V4 | 3.65038 | 3.38861 | 4.00711 |
-
-| Metric | Avg | Min | Max |
-| --- | ---: | ---: | ---: |
-| Points | 105000 | 60000 | 150000 |
-| Filtered points | 64500 | 21000 | 120000 |
-| Pillars | 9739.9 | 3263 | 17460 |
-| Stored points | 63685.6 | 20605 | 118103 |
-
-Average speedup over CUDA modular V4 is `8.24299x`, with a range from `4.20659x` to `13.5323x`. The pipeline latency remains relatively stable because intermediate feature and BEV tensors stay on GPU and full D2H export is skipped, while the modular wrapper repeatedly moves large intermediate buffers across the CPU/GPU boundary.
-
-## Nsight Systems Profiling
-
-Nsight Systems was used to compare the modular CUDA V4 path with the GPU-resident pipeline V4 path. Two dedicated profile targets isolate each path:
-
-```text
-profile_cuda_modular_v4
-profile_cuda_pipeline_v4
-```
-
-The modular V4 profile runs the standalone CUDA wrappers repeatedly:
-
-```text
-cudaRangeFilterPrefixSum
-cudaComputePillarCoords
-cudaPillarScatter
-cudaBuildPillarPointStorage
-cudaGeneratePillarFeatures
-cudaBuildBevPseudoImage
-```
-
-The pipeline V4 profile repeatedly runs:
-
-```text
-cudaPreprocessPipelineV4
-```
-
-Both profiles were captured with 5 repeats on the same local NVIDIA GeForce RTX 4060 Laptop GPU.
-
-| Profile | Kernel Timeline | Memory Timeline | HtoD Memcpy | DtoH Memcpy | Key Observation |
-| --- | ---: | ---: | ---: | ---: | --- |
-| CUDA modular V4 | 0.6% | 99.4% | 47.0% | 51.6% | Dominated by repeated intermediate H2D/D2H transfers and wrapper memory operations. |
-| CUDA pipeline V4 | 21.7% | 78.3% | 34.4% | 1.9% | Full feature and BEV copy-back are removed; DtoH traffic drops sharply. |
-| CUDA workspace V4 benchmark | 25.6% | 74.4% | 48.7% | 2.7% | Reused workspace keeps DtoH low; remaining memory activity is mostly input H2D and device-side initialization. |
-
-The modular V4 timeline is almost entirely memory-transfer dominated. CUDA kernels account for only about `0.6%` of the captured GPU timeline, while HtoD and DtoH memory copies account for most of the activity. This matches the wrapper-level benchmark: the modular implementation repeatedly moves intermediate tensors between CPU and GPU after each stage.
-
-The GPU-resident V4 timeline is more compact. Kernel share rises to about `21.7%`, and DtoH memcpy drops from about `51.6%` to about `1.9%`, because the feature tensor and BEV pseudo-image stay on the GPU during latency measurement. The remaining memory activity is mostly input H2D transfer and device-side initialization, especially `cudaMemset`, which points to the next optimization step: a reusable CUDA workspace and more careful buffer initialization.
-
-The workspace V4 profile continues that direction. The captured benchmark still contains workspace setup and comparison code, so CUDA API activity such as `cudaMalloc` can still appear in the timeline. The repeated workspace path itself reuses preallocated buffers, and the profile shows DtoH staying low at about `2.7%`. The remaining visible memory work is mostly HtoD input upload and memset. That makes the next likely optimization target buffer clearing: reducing full-buffer `cudaMemset` calls with active-pillar clearing, touched-cell lists, or generation counters.
-
-## Repository Layout
+## Repository Structure
 
 ```text
 .
-├── CMakeLists.txt
-├── README.md
+├── CMakeLists.txt                       # Build definitions for CPU/CUDA operators, tests, benchmarks, and profilers
+├── make_data.py                         # Zero-dependency generator for 10-frame synthetic KITTI workload gradients
 ├── include/
-│   ├── config.hpp
-│   ├── cpu_bev.hpp
-│   ├── cpu_feature.hpp
-│   ├── cpu_pillar.hpp
-│   ├── cpu_pillar_scatter.hpp
-│   ├── cpu_pillar_storage.hpp
-│   ├── cpu_preprocess.hpp
-│   ├── cuda_pipeline.cuh
-│   ├── cuda_preprocess.cuh
-│   ├── cuda_workspace.cuh
-│   ├── kitti_reader.hpp
-│   └── point.hpp
+│   ├── point.hpp                        # PointXYZI data structure
+│   ├── config.hpp                       # RangeConfig & PillarConfig defaults
+│   ├── kitti_reader.hpp                 # Binary KITTI Velodyne (.bin) point cloud loader
+│   ├── cpu_preprocess.hpp               # CPU range filter interface
+│   ├── cpu_pillar.hpp                   # Grid dimension helpers & PillarCoord mapping
+│   ├── cpu_pillar_scatter.hpp           # CPU hash-map pillar grouping structures & API
+│   ├── cpu_pillar_storage.hpp           # Fixed-capacity per-pillar point buffer structures & API
+│   ├── cpu_feature.hpp                  # 9D pillar feature tensor structures & API
+│   ├── cpu_bev.hpp                      # Dense [C, H, W] BEV pseudo-image structures & API
+│   ├── cuda_preprocess.cuh              # Modular per-stage CUDA wrapper interfaces
+│   ├── cuda_pipeline.cuh                # GPU-resident pipelines (V1-V4) & V4 debug validation API
+│   └── cuda_workspace.cuh               # Pre-allocated CudaPreprocessWorkspace lifecycle & execution API
 ├── src/
-│   ├── cpu_bev.cpp
-│   ├── cpu_feature.cpp
-│   ├── cpu_pillar.cpp
-│   ├── cpu_pillar_scatter.cpp
-│   ├── cpu_pillar_storage.cpp
-│   ├── cpu_range_filter.cpp
-│   ├── cuda_bev.cu
-│   ├── cuda_feature.cu
-│   ├── cuda_pillar_coord.cu
-│   ├── cuda_pillar_scatter.cu
-│   ├── cuda_pillar_storage.cu
-│   ├── cuda_pipelinev1.cu
-│   ├── cuda_pipelinev2.cu
-│   ├── cuda_pipelinev3.cu
-│   ├── cuda_pipelinev4.cu
-│   ├── cuda_range_filter.cu
-│   ├── cuda_workspace.cu
-│   ├── benchmark.cpp
-│   ├── benchmark_cuda_pipelinev1.cpp
-│   ├── benchmark_cuda_pipelinev2.cpp
-│   ├── benchmark_cuda_pipelinev3.cpp
-│   ├── benchmark_cuda_pipelinev4.cpp
-│   ├── benchmark_cuda_timing.cu
-│   ├── benchmark_cuda_workspace_v4.cpp
-│   ├── benchmark_multi_frame.cpp
-│   ├── kitti_reader.cpp
-│   ├── main.cpp
-│   ├── profile_cuda_modular_v4.cpp
-│   ├── profile_cuda_pipeline_v4.cpp
-│   └── validate_cuda_pipelinev4_kitti.cpp
-├── tests/
-│   ├── test_cpu_bev.cpp
-│   ├── test_cpu_feature.cpp
-│   ├── test_cpu_pillar.cpp
-│   ├── test_cpu_pillar_scatter.cpp
-│   ├── test_cpu_pillar_storage.cpp
-│   ├── test_cpu_range_filter.cpp
-│   ├── test_cuda_bev.cpp
-│   ├── test_cuda_feature.cpp
-│   ├── test_cuda_pillar_coord.cpp
-│   ├── test_cuda_pillar_scatter.cpp
-│   ├── test_cuda_pillar_storage.cpp
-│   ├── test_cuda_pipeline.cpp
-│   ├── test_cuda_pipelinev2.cpp
-│   ├── test_cuda_pipelinev3.cpp
-│   ├── test_cuda_pipelinev4.cpp
-│   ├── test_cuda_workspace_v4.cpp
-│   ├── test_cuda_range_filter.cpp
-│   └── test_cuda_range_filter_prefix.cpp
-└── data/
-    └── 000000.bin
+│   ├── kitti_reader.cpp                 # KITTI .bin reader implementation
+│   ├── main.cpp                         # Minimal CLI entry point (point loading + CPU range filter sanity check)
+│   ├── cpu_*.cpp                        # Standalone CPU reference implementations for all 6 stages
+│   ├── cuda_range_filter.cu             # Atomic & Thrust exclusive-scan CUDA range filters
+│   ├── cuda_pillar_coord.cu             # Elementwise CUDA coordinate projection kernel
+│   ├── cuda_pillar_scatter.cu           # Lock-free/spin-wait atomicCAS grid scatter kernel
+│   ├── cuda_pillar_storage.cu           # Dual-counter per-pillar point storage & truncation kernel
+│   ├── cuda_feature.cu                  # Two-pass pillar mean + 9D feature generation kernels
+│   ├── cuda_bev.cu                      # Contention-free (pillar, channel) BEV scatter kernel
+│   ├── cuda_pipelinev1..v4.cu           # Incremental GPU-resident fused pipelines (V1 through V4)
+│   ├── cuda_workspace.cu                # Reusable device buffer workspace implementation for Pipeline V4
+│   ├── benchmark*.cpp / .cu             # Single-frame, timing-breakdown, workspace, and multi-frame benchmarks
+│   ├── profile_cuda_*.cpp               # Isolated Nsight Systems profiling targets
+│   └── validate_cuda_pipelinev4_kitti.cpp # Full-frame numerical CPU vs. GPU BEV validator
+└── tests/
+    ├── test_cpu_*.cpp                   # Deterministic unit tests for every CPU stage
+    ├── test_cuda_*.cpp                  # Operator-level CUDA correctness tests against CPU reference
+    └── test_cuda_pipeline*.cpp / workspace_v4.cpp # End-to-end pipeline & workspace correctness tests
 ```
 
-## Next Steps
+*(Note: Local point clouds under `data/` and profiling reports under `results/` are git-ignored by default.)*
 
-Possible follow-up optimization stages:
+---
 
-1. Reduce or combine repeated device buffer initialization, especially large `cudaMemset` calls.
-2. Run benchmark results on real KITTI multi-frame data and report average latency.
-3. Add optional full BEV export timing to separate GPU-resident latency from host-visible output latency.
-4. Use Nsight Compute on the feature and BEV kernels to inspect memory throughput, occupancy, and global memory efficiency.
+## Known Limitations & Future Work
+
+With `v1.0` wrapping up the core preprocessing and workspace optimization loop, several natural extensions remain for future iterations:
+
+1. **Sparse Buffer Reset**: Nsight Systems shows that after workspace pre-allocation, per-frame `cudaMemset` calls on `d_key_to_pillar` (`432 × 496 × 4 B ≈ 857 KB`) and `d_bev` (`9 × 496 × 432 × 4 B ≈ 7.7 MB`) represent a meaningful fraction of remaining GPU memory activity. Resetting only active pillar keys/cells from the previous frame—or using a frame generation counter—would further trim sub-millisecond latency.
+2. **Pinned Host Memory & Asynchronous Streams**: Replacing pageable `std::vector` inputs with page-locked host memory (`cudaMallocHost`) and running kernels/resets on non-default `cudaStream_t` handles would allow overlapping H2D point-cloud upload with device-side buffer clearing, and enable explicit benchmarking of optional async D2H BEV export.
+3. **Kernel Fusion & Shared-Memory Reduction**: Fusing `ComputePillarMean`, `GeneratePillarFeature`, and `BuildBevPseudoImage` into a single block-per-pillar kernel using warp-level (`__shfl_down_sync`) reductions would eliminate global-memory round trips through `d_mean_*` and `d_features`.
+4. **End-to-End PointPillars Integration**: Replacing the simplified channel-mean BEV scatter with the learned Pillar Feature Network (`Linear + BatchNorm + ReLU + MaxPool` over `max_points_per_pillar`) and feeding `workspace.d_bev` zero-copy into a TensorRT 2D RPN backbone on full multi-sequence KITTI datasets.
