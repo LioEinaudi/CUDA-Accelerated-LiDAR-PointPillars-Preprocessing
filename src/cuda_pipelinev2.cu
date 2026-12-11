@@ -59,6 +59,7 @@ namespace
         int num_points,
         RangeConfig range,
         PillarConfig pillar,
+        PillarGrid grid,
         PillarCoord *coords)
     {
         unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -68,11 +69,7 @@ namespace
 
         PointXYZI point = points[idx];
 
-        int pillar_x = static_cast<int>(floorf((point.x - range.min_x) / pillar.voxel_x));
-
-        int pillar_y = static_cast<int>(floorf((point.y - range.min_y) / pillar.voxel_y));
-
-        coords[idx] = PillarCoord{pillar_x, pillar_y};
+        coords[idx] = grid.locate(point, range, pillar);
     }
     __global__ void pipelinePillarScatterKernel(
         const PillarCoord *coords,
@@ -259,7 +256,7 @@ CudaPipelineSummary cudaPreprocessPipelineV2(const std::vector<PointXYZI> &point
     }
 
     int filtered_blocks = (result.filtered_count + threads - 1) / threads;
-    pipelineComputePillarCoordKernel<<<filtered_blocks, threads>>>(d_filtered_points, result.filtered_count, range, pillar, d_coords);
+    pipelineComputePillarCoordKernel<<<filtered_blocks, threads>>>(d_filtered_points, result.filtered_count, range, pillar, PillarGrid{grid_x, grid_y}, d_coords);
     checkCuda(cudaGetLastError(), "pipelineComputePillarCoordKernel launch failed");
     checkCuda(cudaDeviceSynchronize(), "pipelineComputePillarCoordKernel failed");
 

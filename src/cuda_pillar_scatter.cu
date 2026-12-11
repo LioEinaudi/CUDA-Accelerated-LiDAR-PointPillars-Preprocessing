@@ -21,12 +21,12 @@ __global__ void pillarScatterKernel(
         return;
 
     PillarCoord coord = coords[idx];
-    int key = coord.x + grid_x * coord.y;
-    if (key < 0 || key >= grid_size) {
+    if (coord.x < 0 || coord.x >= grid_x || coord.y < 0 || coord.y >= grid_size / grid_x) {
         point_to_pillar[idx] = -1;
         return;
     }
 
+    int key = coord.x + grid_x * coord.y;
     int old = atomicCAS(&key_to_pillar[key], -1, -2);
     int pillar_index; 
     if (old == -1)

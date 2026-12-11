@@ -64,6 +64,7 @@ __global__ void workspaceComputePillarCoordKernel(
     int num_points,
     RangeConfig range,
     PillarConfig pillar,
+        PillarGrid grid,
     PillarCoord *coords)
 {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -71,9 +72,7 @@ __global__ void workspaceComputePillarCoordKernel(
         return;
 
     PointXYZI point = points[idx];
-    int pillar_x = static_cast<int>(floorf((point.x - range.min_x) / pillar.voxel_x));
-    int pillar_y = static_cast<int>(floorf((point.y - range.min_y) / pillar.voxel_y));
-    coords[idx] = PillarCoord{pillar_x, pillar_y};
+    coords[idx] = grid.locate(point, range, pillar);
 }
 
 __global__ void workspacePillarScatterKernel(
@@ -377,7 +376,7 @@ CudaPipelineSummary cudaPreprocessPipelineV4Workspace(
         return result;
 
     int filtered_blocks = (result.filtered_count + threads - 1) / threads;
-    workspaceComputePillarCoordKernel<<<filtered_blocks, threads>>>(workspace.d_filtered_points, result.filtered_count, range, pillar, workspace.d_coords);
+    workspaceComputePillarCoordKernel<<<filtered_blocks, threads>>>(workspace.d_filtered_points, result.filtered_count, range, pillar, PillarGrid{grid_x, grid_y}, workspace.d_coords);
     checkCuda(cudaGetLastError(), "workspaceComputePillarCoordKernel launch failed");
     checkCuda(cudaDeviceSynchronize(), "workspaceComputePillarCoordKernel failed");
 

@@ -9,6 +9,7 @@ __global__ void computePillarCoordKernel (
     int num_points , 
     RangeConfig range ,
     PillarConfig pillar ,
+    PillarGrid grid,
     PillarCoord * coords 
 ){
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x; 
@@ -18,6 +19,11 @@ __global__ void computePillarCoordKernel (
 
     PointXYZI point = points[idx];
 
+    if (point.x >= range.min_x && point.x < range.max_x &&
+        point.y >= range.min_y && point.y < range.max_y) {
+        coords[idx] = grid.locate(point, range, pillar);
+        return;
+    }
     int pillar_x = static_cast<int>(floorf((point.x - range.min_x) / pillar.voxel_x));
 
     int pillar_y = static_cast<int>(floorf((point.y - range.min_y) / pillar.voxel_y)); 
@@ -34,6 +40,7 @@ std::vector<PillarCoord>cudaComputePillarCoords(
         return {};
 
     
+    auto grid = getPillarGrid(range, pillar);
     int num_points = static_cast<int>(points.size());
     size_t points_bytes = points.size() * sizeof(PointXYZI);
     size_t coord_bytes = points.size() * sizeof(PillarCoord);
@@ -50,7 +57,7 @@ std::vector<PillarCoord>cudaComputePillarCoords(
     int threads = 256;
     int blocks = (num_points + threads - 1) / threads; 
 
-    computePillarCoordKernel <<< blocks , threads>>>(d_points,num_points,range,pillar,d_coords ) ;
+    computePillarCoordKernel <<< blocks , threads>>>(d_points,num_points,range,pillar,grid,d_coords ) ;
     cudaError_t err = cudaGetLastError();
     if ( err != cudaSuccess )
         throw std::runtime_error(cudaGetErrorString(err));
