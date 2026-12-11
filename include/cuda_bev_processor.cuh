@@ -15,6 +15,7 @@ public:
     // Keep input alive until the stream passes this frame. Use pinned host memory
     // for asynchronous uploads. A zero-length frame produces an all-zero BEV.
     void enqueueHost(const PointXYZI* points, std::size_t count);
+    void enqueueDevice(const PointXYZI* points, std::size_t count);
 
     // CHW float32 output. Consume on the same stream before the next enqueue.
     const float* deviceBev() const;

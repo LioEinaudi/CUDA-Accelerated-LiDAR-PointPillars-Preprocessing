@@ -207,6 +207,10 @@ void CudaBevProcessor::enqueueHost(const PointXYZI* points, std::size_t n) {
                                  cudaMemcpyHostToDevice, impl_->stream), "upload points");
     impl_->run(impl_->upload.get(), static_cast<int>(n));
 }
+void CudaBevProcessor::enqueueDevice(const PointXYZI* points, std::size_t n) {
+    impl_->validate(points, n);
+    impl_->run(points, static_cast<int>(n));
+}
 const float* CudaBevProcessor::deviceBev() const { return impl_->bev.get(); }
 PillarGrid CudaBevProcessor::grid() const { return impl_->grid; }
 

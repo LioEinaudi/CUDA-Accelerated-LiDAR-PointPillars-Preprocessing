@@ -56,8 +56,13 @@ int main() {
         processor.enqueueHost(points.data(), 1); // all filtered
         compare(processor, empty);
 
-        processor.enqueueHost(points.data(), points.size());
+        PointXYZI* device = nullptr;
+        check(cudaMalloc(&device, points.size() * sizeof(PointXYZI)));
+        check(cudaMemcpyAsync(device, points.data(), points.size() * sizeof(PointXYZI),
+                              cudaMemcpyHostToDevice, stream));
+        processor.enqueueDevice(device, points.size());
         compare(processor, reference);
+        check(cudaFree(device));
 
         bool rejected = false;
         try { processor.enqueueHost(points.data(), points.size() + 1); }
@@ -65,7 +70,7 @@ int main() {
         assert(rejected);
         compare(processor, reference);
         CudaBevProcessor zero(0, range, pillar, stream);
-        zero.enqueueHost(nullptr, 0);
+        zero.enqueueDevice(nullptr, 0);
         compare(zero, empty);
     }
     check(cudaStreamDestroy(stream));
