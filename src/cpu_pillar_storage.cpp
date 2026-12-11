@@ -22,6 +22,7 @@ PillarPointStorage cpuBuildPillarPointStorage (
 
     for (int i = 0; i < scatter.point_to_pillar.size(); i ++ ) {
         int pillar_index = scatter.point_to_pillar[i];
+        if (pillar_index < 0) continue;
         int offset = storage.pillar_point_count[pillar_index]; 
 
         if ( offset< pillar.max_points_per_pillar) {
