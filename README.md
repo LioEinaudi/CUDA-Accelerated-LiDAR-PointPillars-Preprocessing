@@ -1,12 +1,23 @@
 # CUDA-Accelerated LiDAR PointPillars Preprocessing
 
-A C++17/CUDA implementation of the LiDAR point-cloud-to-BEV preprocessing pipeline for PointPillars-style 3D object detection. Rather than treating GPU acceleration as an isolated kernel exercise, this project investigates the full systems bottleneck path—progressing from a standalone CPU reference and modular CUDA kernel wrappers to a profiling-guided, GPU-resident pipeline with reusable device workspaces.
+A C++17 library and CLI for turning XYZI LiDAR frames into nine-channel, mean-pooled PointPillars BEV tensors. The CPU and CUDA BEV APIs accept contiguous point buffers and configurable ranges, voxel sizes and capacity limits. The KITTI configuration produces a `[9, 496, 432]` float32 tensor.
 
-> **Project Scope (`v1.0`)**: This repository focuses strictly on the geometric and data-parallel preprocessing path from raw KITTI Velodyne `.bin` point clouds to dense Bird's-Eye-View (BEV) pseudo-image tensors (`[9, 496, 432]`). Learned neural network components (the Pillar Feature Network linear/max-pooling layers and the 2D CNN detection backbone) are intentionally excluded; BEV construction uses deterministic channel-wise mean pooling so every stage can be numerically validated end-to-end against the CPU baseline.
+## Fused BEV performance
 
----
+Measured on an RTX 4060 Laptop GPU with CUDA 13.1, a Release build targeting SM 89, and 200 timed calls after warmup. The same 120,000-point frame produced 17,353 filtered points, 16,645 pillars and 17,353 stored points with a 20,000-pillar cap.
 
-## Performance Highlights
+| Path | Mean (ms) | P50 (ms) | P95 (ms) |
+| --- | ---: | ---: | ---: |
+| V4 workspace, pageable host input | 0.342 | 0.338 | 0.361 |
+| Fused BEV, pageable host input | 0.264 | 0.263 | 0.275 |
+| Fused BEV, pinned host input | 0.239 | 0.241 | 0.243 |
+| Fused BEV, device input | 0.074 | 0.074 | 0.077 |
+
+Wall time includes preprocessing and synchronous summary retrieval. Host-input timings include the per-frame upload. The pinned and device measurements start with the frame already in the indicated memory. Workspace setup, file I/O and full BEV download are outside timing. With pageable input the fused path was **1.29× faster** than the V4 workspace on this frame. The maximum absolute difference across all 1,928,448 BEV values was `3.8147e-6`. On the ten local synthetic frames (60k–150k points, 50 repeats each), the pageable-input speedup ranged from 1.16× to 1.35×.
+
+The CUDA processor stably groups point indices by cell and ranks occupied cells by their first input position. A fused kernel computes the nine channel means directly from the retained points. The CPU path uses a cell lookup table and two passes over the points. Both paths retain the first occupied cells and the first points per retained cell when limits bind. Both paths work directly on retained indices and point data, with memory proportional to frame capacity and grid area.
+
+## Historical V1–V4 performance
 
 Evaluated on an **NVIDIA GeForce RTX 4060 Laptop GPU** using a 120,000-point KITTI frame (`17,353` in-range points, `16,645` non-empty pillars, `max_pillars = 20000`):
 
@@ -28,7 +39,7 @@ Evaluated on an **NVIDIA GeForce RTX 4060 Laptop GPU** using a 120,000-point KIT
 ### Measurement Boundaries
 
 To keep performance claims transparent and reproducible:
-1. **GPU-Resident Output Retention**: In production 3D detection pipelines, the preprocessed BEV tensor is consumed directly on GPU by a downstream backbone (e.g., TensorRT). Accordingly, the `V3`, `V4`, and `Workspace V4` benchmark paths keep the feature and BEV tensors in device memory and copy back only compact validation summaries (`filtered_count`, `num_pillars`, `stored_points`). Host-visible BEV export is isolated in `cudaPreprocessPipelineV4Debug`.
+1. **GPU-Resident Output Retention**: In production 3D detection pipelines, the preprocessed BEV tensor is consumed directly on GPU by a downstream backbone (e.g., TensorRT). Accordingly, the `V3`, `V4`, and `Workspace V4` benchmark paths keep the feature and BEV tensors in device memory and copy back only compact validation summaries (`filtered_count`, `num_pillars`, `stored_points`). The V4 debug entry point and the fused processor’s `copyBev()` provide host-visible output.
 2. **Workspace Lifecycle Accounting**: The `0.485 ms` Workspace V4 figure measures steady-state per-frame latency across repeated calls after `createCudaPreprocessWorkspace`. One-time workspace allocation and `destroyCudaPreprocessWorkspace` cleanup are treated as lifecycle costs outside the per-frame loop.
 
 ---
@@ -87,7 +98,7 @@ Dense BEV Tensor        [9, 496, 432]                       Contiguous [C, H, W]
 
 4. **Fixed-Size Pillar Point Storage (`cpu_pillar_storage.cpp` / `cuda_pillar_storage.cu`)**
    - Packs variable-length point groups into a flat `[max_pillars * max_points_per_pillar]` buffer indexed by `pillar_index * max_points_per_pillar + offset`.
-   - Each CUDA thread reserves a slot via `offset = atomicAdd(&raw_point_count[pillar_index], 1)`. Only threads with `offset < max_points_per_pillar` write the point and increment `pillar_point_count[pillar_index]`, matching CPU truncation semantics.
+   - Each CUDA thread reserves a slot via `offset = atomicAdd(&raw_point_count[pillar_index], 1)`. Only threads with `offset < max_points_per_pillar` write the point and increment `pillar_point_count[pillar_index]`. In this legacy atomic path, scheduling determines which points survive truncation.
 
 5. **9D Pillar Feature Generation (`cpu_feature.cpp` / `cuda_feature.cu`)**
    - Generates a `[num_pillars, max_points_per_pillar, 9]` feature tensor encoding raw `(x, y, z, intensity)`, offsets to the pillar's arithmetic point mean `(x - mean_x, y - mean_y, z - mean_z)`, and offsets to the geometric voxel center `(x - center_x, y - center_y)`.
@@ -183,49 +194,58 @@ Captured over 5 repeated iterations on the RTX 4060 Laptop GPU (`profile_cuda_mo
 
 ## Getting Started
 
-### Prerequisites
+### Build and test
 
-- **OS**: Linux
-- **Build System**: CMake `>= 3.16`
-- **Compilers**: C++17 host compiler (`g++` / `clang++`) and NVIDIA CUDA Toolkit (`nvcc` + bundled Thrust; configured with `CMAKE_CUDA_ARCHITECTURES "native"`)
-- **Optional**: Python 3 (standard library only, for `make_data.py` synthetic point-cloud generation) and NVIDIA Nsight Systems (`nsys`, for timeline profiling)
-
-### Build
+Use CMake 3.18 or later and a C++17 compiler. The CUDA backend also requires an NVIDIA toolkit with CUB and Thrust. CMake detects the CUDA compiler and respects `CMAKE_CUDA_ARCHITECTURES`. Set it explicitly for a deployment GPU, for example `-DCMAKE_CUDA_ARCHITECTURES=89` for Ada. Python 3 is optional for generating example frames.
 
 ```bash
-cmake -S . -B build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
+(cd build && ctest --output-on-failure)
+
+# CPU-only installation
+cmake -S . -B build/cpu -DCMAKE_BUILD_TYPE=Release -DPOINTPILLARS_ENABLE_CUDA=OFF
+cmake --build build/cpu -j
+(cd build/cpu && ctest --output-on-failure)
+cmake --install build/cpu --prefix "$PWD/build/install-cpu"
 ```
 
-### Run Unit & Integration Tests
+Use `-DBUILD_TESTING=OFF -DPOINTPILLARS_BUILD_BENCHMARKS=OFF` for a library and CLI build. Tests generate their own inputs. Release test targets keep assertions enabled.
 
-All unit tests use deterministic synthetic point clouds and require no external dataset files. If run in an environment without a visible CUDA device, CUDA test binaries gracefully skip and exit with code `0`.
+### Process a frame
 
 ```bash
-# CPU stage unit tests
-./build/test_cpu_range_filter
-./build/test_cpu_pillar
-./build/test_cpu_pillar_scatter
-./build/test_cpu_pillar_storage
-./build/test_cpu_feature
-./build/test_cpu_bev
-
-# CUDA operator unit tests (validated against CPU reference)
-./build/test_cuda_range_filter
-./build/test_cuda_range_filter_prefix
-./build/test_cuda_pillar_coord
-./build/test_cuda_pillar_scatter
-./build/test_cuda_pillar_storage
-./build/test_cuda_feature
-./build/test_cuda_bev
-
-# GPU-resident pipeline & workspace integration tests
-./build/test_cuda_pipelinev1
-./build/test_cuda_pipelinev2
-./build/test_cuda_pipelinev3
-./build/test_cuda_pipelinev4
-./build/test_cuda_workspace_v4
+python3 make_data.py
+./build/pointpillars_preprocess data/synthetic/000000.bin --backend cpu
+./build/pointpillars_preprocess data/synthetic/000000.bin --backend cuda \
+    --range -40 40 -32 32 -3 2 --voxel 0.2 0.25 \
+    --max-pillars 16000 --max-points-per-pillar 32 --bev frame.f32
 ```
+
+Input records contain four consecutive float32 values in KITTI order `x, y, z, intensity`. The CLI defaults to CPU and prints the three counts and output shape. `--bev` writes contiguous float32 in `[channel, y, x]` order, without a header. The example above produces `[9, 256, 400]`. All range upper bounds are exclusive. A partial XY cell at an upper edge is included. Z bounds filter the points in each vertical pillar.
+
+### Embed the library
+
+Install with `cmake --install build --prefix /your/prefix` and configure the consumer with `-DCMAKE_PREFIX_PATH=/your/prefix`. The same targets are available through `add_subdirectory`.
+
+```cmake
+find_package(PointPillars REQUIRED COMPONENTS cpu)
+target_link_libraries(my_app PRIVATE PointPillars::cpu)
+```
+
+Call `cpuPreprocessBev(points, count, range, pillar)` from `bev_pipeline.hpp`. The returned `BevResult` owns its CHW tensor and summary. For CUDA, request the `cuda` component and link `PointPillars::cuda`. A C++ consumer can include the CUDA API header in a normal `.cpp` file.
+
+```cpp
+#include "cuda_bev_processor.cuh"
+
+// stream and the device input belong to the caller.
+CudaBevProcessor processor(max_points, range, pillar, stream);
+processor.enqueueDevice(device_points, count);
+const float* chw = processor.deviceBev();
+// Enqueue the downstream consumer of chw on stream before submitting another frame.
+```
+
+Construct one processor per concurrent stream on its CUDA device. Keep the stream alive for the processor’s lifetime and keep the input alive until the stream has finished reading it. For host buffers use `enqueueHost` with pageable or pinned memory. Pinned input supports asynchronous uploads. Each processor reuses its output on the next frame. `summary()` and `copyBev()` synchronize the stream for host access. An empty frame produces a zero-filled tensor of the configured shape. A frame larger than the declared capacity raises `std::invalid_argument`.
 
 To run full-frame numerical BEV validation on a KITTI `.bin` point cloud (`float32 x, y, z, intensity`):
 
@@ -240,7 +260,7 @@ To run full-frame numerical BEV validation on a KITTI `.bin` point cloud (`float
 ./build/benchmark data/000000.bin
 ./build/benchmark_cuda_timing data/000000.bin
 
-# 2. Progressive GPU-resident pipelines (V1-V4) & reusable Workspace V4
+# 2. V1–V4 and fused BEV with pageable, pinned and device-resident input
 ./build/benchmark_cuda_pipelinev1 data/000000.bin
 ./build/benchmark_cuda_pipelinev2 data/000000.bin
 ./build/benchmark_cuda_pipelinev3 data/000000.bin
@@ -276,12 +296,14 @@ nsys profile -o results/nsight/benchmark_cuda_workspace_v4 ./build/benchmark_cud
 │   ├── cpu_pillar_storage.hpp           # Fixed-capacity per-pillar point buffer structures & API
 │   ├── cpu_feature.hpp                  # 9D pillar feature tensor structures & API
 │   ├── cpu_bev.hpp                      # Dense [C, H, W] BEV pseudo-image structures & API
+│   ├── bev_pipeline.hpp                 # CPU BEV and shared summary
+│   ├── cuda_bev_processor.cuh           # Stream-bound CUDA BEV processor
 │   ├── cuda_preprocess.cuh              # Modular per-stage CUDA wrapper interfaces
 │   ├── cuda_pipeline.cuh                # GPU-resident pipelines (V1-V4) & V4 debug validation API
 │   └── cuda_workspace.cuh               # Pre-allocated CudaPreprocessWorkspace lifecycle & execution API
 ├── src/
 │   ├── kitti_reader.cpp                 # KITTI .bin reader implementation
-│   ├── main.cpp                         # Minimal CLI entry point (point loading + CPU range filter sanity check)
+│   ├── main.cpp                         # Configurable CPU/CUDA preprocessing CLI and raw BEV export
 │   ├── cpu_*.cpp                        # Standalone CPU reference implementations for all 6 stages
 │   ├── cuda_range_filter.cu             # Atomic & Thrust exclusive-scan CUDA range filters
 │   ├── cuda_pillar_coord.cu             # Elementwise CUDA coordinate projection kernel
@@ -290,6 +312,8 @@ nsys profile -o results/nsight/benchmark_cuda_workspace_v4 ./build/benchmark_cud
 │   ├── cuda_feature.cu                  # Two-pass pillar mean + 9D feature generation kernels
 │   ├── cuda_bev.cu                      # Contention-free (pillar, channel) BEV scatter kernel
 │   ├── cuda_pipelinev1..v4.cu           # Incremental GPU-resident fused pipelines (V1 through V4)
+│   ├── bev_pipeline.cpp                 # Direct CPU pooling
+│   ├── cuda_bev_processor.cu            # Stable grouping and fused CUDA pooling
 │   ├── cuda_workspace.cu                # Reusable device buffer workspace implementation for Pipeline V4
 │   ├── benchmark*.cpp / .cu             # Single-frame, timing-breakdown, workspace, and multi-frame benchmarks
 │   ├── profile_cuda_*.cpp               # Isolated Nsight Systems profiling targets
@@ -304,11 +328,8 @@ nsys profile -o results/nsight/benchmark_cuda_workspace_v4 ./build/benchmark_cud
 
 ---
 
-## Known Limitations & Future Work
+## Integration limits
 
-With `v1.0` wrapping up the core preprocessing and workspace optimization loop, several natural extensions remain for future iterations:
+The BEV channels are arithmetic means of geometric features. Integrating a learned PointPillars encoder requires feeding point features into its trained network. The modular stage APIs expose the padded features for that use case. The fused BEV API produces the pooled image directly.
 
-1. **Sparse Buffer Reset**: Nsight Systems shows that after workspace pre-allocation, per-frame `cudaMemset` calls on `d_key_to_pillar` (`432 × 496 × 4 B ≈ 857 KB`) and `d_bev` (`9 × 496 × 432 × 4 B ≈ 7.7 MB`) represent a meaningful fraction of remaining GPU memory activity. Resetting only active pillar keys/cells from the previous frame—or using a frame generation counter—would further trim sub-millisecond latency.
-2. **Pinned Host Memory & Asynchronous Streams**: Replacing pageable `std::vector` inputs with page-locked host memory (`cudaMallocHost`) and running kernels/resets on non-default `cudaStream_t` handles would allow overlapping H2D point-cloud upload with device-side buffer clearing, and enable explicit benchmarking of optional async D2H BEV export.
-3. **Kernel Fusion & Shared-Memory Reduction**: Fusing `ComputePillarMean`, `GeneratePillarFeature`, and `BuildBevPseudoImage` into a single block-per-pillar kernel using warp-level (`__shfl_down_sync`) reductions would eliminate global-memory round trips through `d_mean_*` and `d_features`.
-4. **End-to-End PointPillars Integration**: Replacing the simplified channel-mean BEV scatter with the learned Pillar Feature Network (`Linear + BatchNorm + ReLU + MaxPool` over `max_points_per_pillar`) and feeding `workspace.d_bev` zero-copy into a TensorRT 2D RPN backbone on full multi-sequence KITTI datasets.
+The V1–V4 CUDA experiments use atomic slot assignment. When capacity limits bind, GPU scheduling can change which cells or points survive in those implementations. The fused CPU and CUDA APIs use input order for both limits. Floating-point rounding can still produce small differences across backends.
