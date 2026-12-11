@@ -44,7 +44,8 @@ PillarFeatureTensor cpuGeneratePillarFeatures(
         for (int point_offset = 0; point_offset < count; point_offset ++ ) {
             int point_index = getPillarPointIndex(pillar_index, point_offset, pillar);
             PointXYZI p = storage.pillar_points[point_index];
-            std::vector<float> feature(9);
+            const int base = getFeatureIndex(pillar_index, point_offset, 0, pillar.max_points_per_pillar, kPillarFeatureDim);
+            float* feature = tensor.features.data() + base;
             feature[0] = p.x;
             feature[1] = p.y;
             feature[2] = p.z;
@@ -54,10 +55,6 @@ PillarFeatureTensor cpuGeneratePillarFeatures(
             feature[6] = p.z - mean_z;
             feature[7] = p.x - center_x;
             feature[8] = p.y - center_y ;
-            for (int i = 0; i < kPillarFeatureDim; i ++ ) {
-                int featureindex = getFeatureIndex(pillar_index, point_offset, i, pillar.max_points_per_pillar, kPillarFeatureDim);
-                tensor.features[featureindex] = feature[i]; 
-            }
         }
     }
     return tensor; 
