@@ -43,6 +43,11 @@ endif()
 
 add_executable(pointpillars_preprocess src/main.cpp)
 target_link_libraries(pointpillars_preprocess PRIVATE pointpillars_cpu)
+if(pointpillars_has_cuda)
+    target_link_libraries(pointpillars_preprocess PRIVATE pointpillars_cuda)
+    target_compile_definitions(pointpillars_preprocess PRIVATE POINTPILLARS_HAS_CUDA)
+endif()
+
 function(pointpillars_test target source library)
     add_executable(${target} tests/${source}.cpp)
     target_link_libraries(${target} PRIVATE ${library})
