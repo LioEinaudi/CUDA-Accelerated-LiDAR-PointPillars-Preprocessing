@@ -45,6 +45,8 @@ int main()
         small.max_pillars = 1;
         reduced = cudaPreprocessPipelineV4Workspace(points, range, small, workspace);
         assert(reduced.num_pillars == 1 && reduced.stored_points == 1);
+        auto empty = cudaPreprocessPipelineV4Workspace({}, range, small, workspace);
+        assert(empty.num_pillars == 0 && empty.stored_points == 0);
         destroyCudaPreprocessWorkspace(workspace);
 
         assert(actual.filtered_count == expected.filtered_count);

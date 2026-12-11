@@ -333,8 +333,6 @@ CudaPipelineSummary cudaPreprocessPipelineV4Workspace(
     CudaPreprocessWorkspace &workspace)
 {
     CudaPipelineSummary result;
-    if (points.empty())
-        return result;
 
     if (points.size() > static_cast<std::size_t>(workspace.max_points)) {
         throw std::runtime_error("points.size() exceeds workspace.max_points");
@@ -357,8 +355,9 @@ CudaPipelineSummary cudaPreprocessPipelineV4Workspace(
     checkCuda(cudaMemset(workspace.d_num_pillars, 0, sizeof(int)), "cudaMemset d_num_pillars failed");
     checkCuda(cudaMemset(workspace.d_raw_point_count, 0, sizeof(int) * workspace.max_pillars), "cudaMemset d_raw_point_count failed");
     checkCuda(cudaMemset(workspace.d_pillar_point_count, 0, sizeof(int) * workspace.max_pillars), "cudaMemset d_pillar_point_count failed");
-    //checkCuda(cudaMemset(workspace.d_features, 0, sizeof(float) * workspace.max_pillars * workspace.max_points_per_pillar * kPillarFeatureDim), "cudaMemset d_features failed");
     checkCuda(cudaMemset(workspace.d_bev, 0, sizeof(float) * workspace.grid_size * kPillarFeatureDim), "cudaMemset d_bev failed");
+
+    if (points.empty()) return result;
 
     checkCuda(cudaMemcpy(workspace.d_input_points, points.data(), sizeof(PointXYZI) * num_points, cudaMemcpyHostToDevice), "cudaMemcpy input points H2D failed");
 
