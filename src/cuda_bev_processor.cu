@@ -104,7 +104,13 @@ __global__ void poolCells(const PointXYZI* points, const int* keys, const int* i
     bev[6 * area + key] = dz / count;
     bev[7 * area + key] = cx / count;
     bev[8 * area + key] = cy / count;
+#if __CUDA_ARCH__ >= 800
+    const unsigned lanes = __activemask();
+    const int stored = __reduce_add_sync(lanes, count);
+    if (int(threadIdx.x % warpSize) == __ffs(lanes) - 1) atomicAdd(&summary->stored_points, stored);
+#else
     atomicAdd(&summary->stored_points, count);
+#endif
 }
 
 } // namespace
