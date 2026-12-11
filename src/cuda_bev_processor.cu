@@ -59,7 +59,7 @@ __global__ void markCellHeads(const int* keys, const int* indices, int n, int ar
 // heads in ORIGINAL order gives the first-seen pillar rank even under saturation.
 __global__ void poolCells(const PointXYZI* points, const int* keys, const int* indices,
                           const int* ranks, int n, PillarGrid grid, RangeConfig range,
-                          PillarConfig pillar, float* bev, PreprocessSummary* summary) {
+                          PillarConfig pillar, float* bev, int* active_keys, PreprocessSummary* summary) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     if (i == 0) summary->num_pillars = min(ranks[n - 1], pillar.max_pillars);
@@ -104,6 +104,7 @@ __global__ void poolCells(const PointXYZI* points, const int* keys, const int* i
     bev[6 * area + key] = dz / count;
     bev[7 * area + key] = cx / count;
     bev[8 * area + key] = cy / count;
+    if (active_keys) active_keys[ranks[indices[i]] - 1] = key;
 #if __CUDA_ARCH__ >= 800
     const unsigned lanes = __activemask();
     const int stored = __reduce_add_sync(lanes, count);
@@ -113,6 +114,13 @@ __global__ void poolCells(const PointXYZI* points, const int* keys, const int* i
 #endif
 }
 
+__global__ void clearActiveCells(float* bev, const int* active_keys, int area,
+                                 const PreprocessSummary* previous) {
+    const int i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= previous->num_pillars) return;
+    const int key = active_keys[i];
+    for (int c = 0; c < kPillarFeatureDim; ++c) bev[c * area + key] = 0;
+}
 } // namespace
 
 struct CudaBevProcessor::Impl {
@@ -127,6 +135,8 @@ struct CudaBevProcessor::Impl {
     DeviceBuffer<int> keys, sorted_keys, indices, sorted_indices;
     DeviceBuffer<unsigned char> scratch;
     DeviceBuffer<float> bev;
+    DeviceBuffer<int> active_keys;
+    int active_capacity;
     DeviceBuffer<PreprocessSummary> counters;
     std::size_t scratch_size = 0;
 
@@ -137,6 +147,10 @@ struct CudaBevProcessor::Impl {
             throw std::invalid_argument("point capacity exceeds 32-bit indexing");
         }
         for (int v = area; v; v >>= 1) ++key_bits;
+        active_capacity = std::min({static_cast<int>(capacity), pillar.max_pillars, area});
+        // A scattered store may touch an entire memory sector. Use sparse clearing
+        // only when the maximum occupancy is a small fraction of the grid.
+        if (active_capacity <= area / 32) active_keys.allocate(active_capacity);
         bev.allocate(std::size_t(area) * kPillarFeatureDim);
         counters.allocate(1);
         upload.allocate(capacity);
@@ -176,7 +190,13 @@ struct CudaBevProcessor::Impl {
         check(cudaMemsetAsync(counters.get(), 0, sizeof(PreprocessSummary), stream), "clear summary");
     }
     void run(const PointXYZI* points, int n) {
-        clearDense();
+        if (active_keys.get()) {
+            const int blocks = 1 + (active_capacity - 1) / threads;
+            clearActiveCells<<<blocks, threads, 0, stream>>>(bev.get(), active_keys.get(), area, counters.get());
+            check(cudaGetLastError(), "clear previous BEV cells");
+        } else {
+            clearDense();
+        }
         clearCounters();
         if (n == 0) return;
         const int blocks = 1 + (n - 1) / threads;
@@ -195,7 +215,7 @@ struct CudaBevProcessor::Impl {
         bytes = scratch_size;
         scan(scratch.get(), bytes, heads, ranks, n);
         poolCells<<<blocks, threads, 0, stream>>>(points, cell_keys.Current(), order.Current(),
-            ranks, n, grid, range, pillar, bev.get(), counters.get());
+            ranks, n, grid, range, pillar, bev.get(), active_keys.get(), counters.get());
         check(cudaGetLastError(), "pool BEV");
     }
 };

@@ -69,6 +69,16 @@ int main() {
         catch (const std::invalid_argument&) { rejected = true; }
         assert(rejected);
         compare(processor, reference);
+        auto sparse_range = range;
+        sparse_range.max_x = 128;
+        CudaBevProcessor sparse(8, sparse_range, pillar, stream);
+        sparse.enqueueHost(points.data(), 8);
+        compare(sparse, cpuPreprocessBev(points.data(), 8, sparse_range, pillar));
+        sparse.enqueueHost(points.data() + 14, 6);
+        compare(sparse, cpuPreprocessBev(points.data() + 14, 6, sparse_range, pillar));
+        sparse.enqueueDevice(nullptr, 0);
+        compare(sparse, cpuPreprocessBev(nullptr, 0, sparse_range, pillar));
+
         CudaBevProcessor zero(0, range, pillar, stream);
         zero.enqueueDevice(nullptr, 0);
         compare(zero, empty);
