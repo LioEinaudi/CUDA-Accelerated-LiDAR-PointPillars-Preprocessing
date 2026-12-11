@@ -1,118 +1,159 @@
-#include "cuda_pipeline.cuh"
+#include "cuda_bev_processor.cuh"
 #include "cuda_workspace.cuh"
 #include "kitti_reader.hpp"
 
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <charconv>
 #include <chrono>
-#include <cstdlib>
+#include <cmath>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
 namespace {
+using Clock = std::chrono::steady_clock;
 
-double elapsedMs(
-    std::chrono::high_resolution_clock::time_point start,
-    std::chrono::high_resolution_clock::time_point end)
-{
-    return std::chrono::duration<double, std::milli>(end - start).count();
-}
+struct Latency {
+    double average, p50, p95;
+};
 
-int parseRepeats(int argc, char **argv)
-{
-    if (argc < 3) {
-        return 20;
+template<class Process>
+Latency measure(int repeats, Process process) {
+    process(); // warm up each path outside timing
+    std::vector<double> samples(repeats);
+    for (auto& sample : samples) {
+        const auto start = Clock::now();
+        process();
+        sample = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     }
-    int repeats = std::atoi(argv[2]);
-    return repeats > 0 ? repeats : 20;
+    std::sort(samples.begin(), samples.end());
+    return {std::accumulate(samples.begin(), samples.end(), 0.0) / repeats,
+            samples[(samples.size() - 1) / 2], samples[std::size_t(std::ceil(repeats * 0.95)) - 1]};
 }
 
+void report(const char* name, Latency latency, PreprocessSummary summary) {
+    std::cout << '\n' << name << ":\navg:            " << latency.average << " ms\n"
+              << "p50:            " << latency.p50 << " ms\np95:            " << latency.p95 << " ms\n"
+              << "filtered count: " << summary.filtered_count << "\npillars:        " << summary.num_pillars
+              << "\nstored points:  " << summary.stored_points << '\n';
+}
+
+int parseRepeats(const std::string& arg) {
+    int repeats = 0;
+    auto parsed = std::from_chars(arg.data(), arg.data() + arg.size(), repeats);
+    if (parsed.ec != std::errc{} || parsed.ptr != arg.data() + arg.size() || repeats <= 0) {
+        throw std::invalid_argument("repeats must be a positive integer");
+    }
+    return repeats;
+}
+
+void check(cudaError_t error) {
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+float validate(const CudaBevProcessor& processor, const BevResult& reference) {
+    const auto summary = processor.summary();
+    const auto bev = processor.copyBev();
+    if (summary.num_pillars != reference.summary.num_pillars ||
+        summary.filtered_count != reference.summary.filtered_count ||
+        summary.stored_points != reference.summary.stored_points ||
+        bev.channels != reference.bev.channels || bev.width != reference.bev.width ||
+        bev.height != reference.bev.height || bev.data.size() != reference.bev.data.size()) {
+        throw std::runtime_error("fused BEV summary or shape mismatch");
+    }
+    float max_error = 0;
+    for (std::size_t i = 0; i < bev.data.size(); ++i) {
+        const float diff = std::fabs(bev.data[i] - reference.bev.data[i]);
+        if (!(diff <= 1e-3f)) throw std::runtime_error("fused BEV numerical mismatch at " + std::to_string(i));
+        max_error = std::max(max_error, diff);
+    }
+    return max_error;
+}
 } // namespace
 
-int main(int argc, char **argv)
-{
-    if (argc < 2) {
-        std::cerr << "Usage: ./benchmark_cuda_workspace_v4 path/to/000000.bin [repeats]\n";
+int main(int argc, char** argv) {
+    if (argc < 2 || argc > 3) {
+        std::cerr << "Usage: benchmark_cuda_workspace_v4 FRAME.bin [repeats]\n";
         return 1;
     }
-
-    RangeConfig range;
-    PillarConfig pillar;
-    pillar.max_pillars = 20000;
-
-    int repeats = parseRepeats(argc, argv);
-    auto points = readKittiBin(argv[1]);
-
     try {
-        std::cout << "Loaded points: " << points.size() << std::endl;
-        std::cout << "Repeats: " << repeats << std::endl;
-        std::cout << std::endl;
+        const auto points = readKittiBin(argv[1]);
+        if (points.size() > std::numeric_limits<int>::max()) throw std::invalid_argument("frame too large");
+        RangeConfig range;
+        PillarConfig pillar;
+        pillar.max_pillars = 20000;
+        const int repeats = argc == 3 ? parseRepeats(argv[2]) : 20;
+        std::cout << "Loaded points: " << points.size() << "\nRepeats: " << repeats << '\n';
 
-        auto workspace = createCudaPreprocessWorkspace(static_cast<int>(points.size()), range, pillar);
+        PreprocessSummary normal_summary;
+        auto normal = measure(repeats, [&] { normal_summary = cudaPreprocessPipelineV4(points, range, pillar); });
+        report("Normal pipeline V4", normal, normal_summary);
 
-        auto normal_warmup = cudaPreprocessPipelineV4(points, range, pillar);
-        auto workspace_warmup = cudaPreprocessPipelineV4Workspace(points, range, pillar, workspace);
-
-        if (normal_warmup.filtered_count != workspace_warmup.filtered_count ||
-            normal_warmup.num_pillars != workspace_warmup.num_pillars ||
-            normal_warmup.stored_points != workspace_warmup.stored_points) {
-            throw std::runtime_error("workspace warmup summary mismatch");
+        auto workspace = createCudaPreprocessWorkspace(std::max(1, static_cast<int>(points.size())), range, pillar);
+        PreprocessSummary workspace_summary;
+        Latency legacy;
+        try {
+            legacy = measure(repeats, [&] {
+                workspace_summary = cudaPreprocessPipelineV4Workspace(points, range, pillar, workspace);
+            });
+        } catch (...) {
+            destroyCudaPreprocessWorkspace(workspace);
+            throw;
         }
-
-        double normal_total_ms = 0.0;
-        CudaPipelineSummary normal_summary;
-        for (int i = 0; i < repeats; ++i) {
-            auto t0 = std::chrono::high_resolution_clock::now();
-            normal_summary = cudaPreprocessPipelineV4(points, range, pillar);
-            auto t1 = std::chrono::high_resolution_clock::now();
-            normal_total_ms += elapsedMs(t0, t1);
-        }
-
-        double workspace_total_ms = 0.0;
-        CudaPipelineSummary workspace_summary;
-        for (int i = 0; i < repeats; ++i) {
-            auto t0 = std::chrono::high_resolution_clock::now();
-            workspace_summary = cudaPreprocessPipelineV4Workspace(points, range, pillar, workspace);
-            auto t1 = std::chrono::high_resolution_clock::now();
-            workspace_total_ms += elapsedMs(t0, t1);
-        }
-
         destroyCudaPreprocessWorkspace(workspace);
-
-        if (normal_summary.filtered_count != workspace_summary.filtered_count ||
-            normal_summary.num_pillars != workspace_summary.num_pillars ||
-            normal_summary.stored_points != workspace_summary.stored_points) {
-            throw std::runtime_error("workspace benchmark summary mismatch");
+        if (normal_summary.num_pillars != workspace_summary.num_pillars ||
+            normal_summary.filtered_count != workspace_summary.filtered_count ||
+            (normal_summary.num_pillars < pillar.max_pillars && normal_summary.stored_points != workspace_summary.stored_points)) {
+            throw std::runtime_error("legacy workspace summary mismatch");
         }
+        report("Workspace pipeline V4", legacy, workspace_summary);
+        std::cout << "Speedup over normal pipeline V4: " << normal.average / legacy.average << "x\n";
 
-        double normal_avg_ms = normal_total_ms / repeats;
-        double workspace_avg_ms = workspace_total_ms / repeats;
+        const auto reference = cpuPreprocessBev(points.data(), points.size(), range, pillar);
+        CudaBevProcessor processor(points.size(), range, pillar);
+        PreprocessSummary summary;
+        auto host = measure(repeats, [&] {
+            processor.enqueueHost(points.data(), points.size());
+            summary = processor.summary();
+        });
+        report("Deterministic fused BEV (host input)", host, summary);
+        const float host_error = validate(processor, reference);
+        std::cout << "max abs diff:   " << host_error << "\nSpeedup over workspace V4: "
+                  << legacy.average / host.average << "x\n";
 
-        std::cout << "Normal pipeline V4:" << std::endl;
-        std::cout << "avg:            " << normal_avg_ms << " ms" << std::endl;
-        std::cout << "filtered count: " << normal_summary.filtered_count << std::endl;
-        std::cout << "pillars:        " << normal_summary.num_pillars << std::endl;
-        std::cout << "stored points:  " << normal_summary.stored_points << std::endl;
-        std::cout << std::endl;
+        PointXYZI* pinned_raw = nullptr;
+        if (!points.empty()) check(cudaMallocHost(&pinned_raw, points.size() * sizeof(PointXYZI)));
+        std::unique_ptr<PointXYZI, decltype(&cudaFreeHost)> pinned(pinned_raw, cudaFreeHost);
+        if (pinned_raw) std::copy(points.begin(), points.end(), pinned.get());
+        auto pinned_host = measure(repeats, [&] {
+            processor.enqueueHost(pinned.get(), points.size());
+            summary = processor.summary();
+        });
+        report("Deterministic fused BEV (pinned host input)", pinned_host, summary);
+        const float pinned_error = validate(processor, reference);
+        std::cout << "max abs diff:   " << pinned_error << '\n';
 
-        std::cout << "Workspace pipeline V4:" << std::endl;
-        std::cout << "avg:            " << workspace_avg_ms << " ms" << std::endl;
-        std::cout << "filtered count: " << workspace_summary.filtered_count << std::endl;
-        std::cout << "pillars:        " << workspace_summary.num_pillars << std::endl;
-        std::cout << "stored points:  " << workspace_summary.stored_points << std::endl;
-        std::cout << std::endl;
-
-        if (workspace_avg_ms > 0.0) {
-            std::cout << "Speedup over normal pipeline V4: "
-                      << normal_avg_ms / workspace_avg_ms << "x" << std::endl;
-        }
-    } catch (const std::runtime_error &error) {
-        std::string message = error.what();
-        if (message.find("no CUDA-capable device") != std::string::npos) {
-            std::cout << "benchmark_cuda_workspace_v4 skipped: no CUDA-capable device" << std::endl;
+        PointXYZI* raw = nullptr;
+        if (!points.empty()) check(cudaMalloc(&raw, points.size() * sizeof(PointXYZI)));
+        std::unique_ptr<PointXYZI, decltype(&cudaFree)> device(raw, cudaFree);
+        if (raw) check(cudaMemcpy(raw, points.data(), points.size() * sizeof(PointXYZI), cudaMemcpyHostToDevice));
+        auto resident = measure(repeats, [&] {
+            processor.enqueueDevice(device.get(), points.size());
+            summary = processor.summary();
+        });
+        report("Deterministic fused BEV (device input)", resident, summary);
+        const float device_error = validate(processor, reference);
+        std::cout << "max abs diff:   " << device_error << '\n';
+    } catch (const std::exception& error) {
+        if (std::string(error.what()).find("no CUDA-capable device") != std::string::npos) {
+            std::cout << "benchmark_cuda_workspace_v4 skipped: no CUDA-capable device\n";
             return 0;
         }
-        throw;
+        std::cerr << error.what() << '\n';
+        return 1;
     }
-
-    return 0;
 }
