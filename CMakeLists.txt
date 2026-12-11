@@ -12,7 +12,7 @@ option(POINTPILLARS_BUILD_BENCHMARKS "Build benchmarks, profilers and dataset va
 add_library(pointpillars_cpu STATIC
     src/kitti_reader.cpp src/cpu_range_filter.cpp src/cpu_pillar.cpp
     src/cpu_pillar_scatter.cpp src/cpu_pillar_storage.cpp src/cpu_feature.cpp
-    src/cpu_bev.cpp)
+    src/cpu_bev.cpp src/bev_pipeline.cpp)
 add_library(PointPillars::cpu ALIAS pointpillars_cpu)
 set_target_properties(pointpillars_cpu PROPERTIES EXPORT_NAME cpu POSITION_INDEPENDENT_CODE ON)
 target_compile_features(pointpillars_cpu PUBLIC cxx_std_17)
@@ -62,6 +62,7 @@ if(BUILD_TESTING)
     foreach(stage range_filter pillar pillar_scatter pillar_storage feature bev)
         pointpillars_test(test_cpu_${stage} test_cpu_${stage} pointpillars_cpu)
     endforeach()
+    pointpillars_test(test_bev_pipeline test_bev_pipeline pointpillars_cpu)
     if(pointpillars_has_cuda)
         foreach(stage range_filter range_filter_prefix pillar_coord pillar_scatter
                 pillar_storage feature bev pipelinev2 pipelinev3 pipelinev4 workspace_v4)

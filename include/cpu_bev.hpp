@@ -6,9 +6,9 @@
 struct BevPseudoImage
 {
     std::vector<float> data;
-    int channels;
-    int height;
-    int width;
+    int channels = 0;
+    int height = 0;
+    int width = 0;
 };
 
 int getBevIndex(

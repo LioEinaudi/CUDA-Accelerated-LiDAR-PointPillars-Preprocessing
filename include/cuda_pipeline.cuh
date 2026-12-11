@@ -1,15 +1,10 @@
 #pragma once
 #include"point.hpp"
 #include"config.hpp"
-#include"cpu_bev.hpp"
+#include "bev_pipeline.hpp"
 #include<vector>
 
-struct CudaPipelineSummary{
-    int filtered_count=0;
-    int num_pillars=0;
-    int stored_points = 0;
-    // float feature_values = 0.0f;
-};
+using CudaPipelineSummary = PreprocessSummary;
 
 struct CudaPipelineV4DebugResult{
     CudaPipelineSummary summary;
