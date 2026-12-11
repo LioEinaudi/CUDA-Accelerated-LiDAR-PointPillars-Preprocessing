@@ -5,6 +5,7 @@
 #include <thrust/scan.h>
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -286,31 +287,41 @@ CudaPreprocessWorkspace createCudaPreprocessWorkspace(
     workspace.max_points = max_points;
     workspace.max_pillars = pillar.max_pillars;
     workspace.max_points_per_pillar = pillar.max_points_per_pillar;
-    workspace.grid_x = getGridX(range, pillar);
-    workspace.grid_y = getGridY(range, pillar);
-    workspace.grid_size = workspace.grid_x * workspace.grid_y;
+    const auto grid = getPillarGrid(range, pillar);
+    workspace.grid_x = grid.width;
+    workspace.grid_y = grid.height;
+    workspace.grid_size = grid.width * grid.height;
+    if (max_points <= 0 || pillar.max_pillars > std::numeric_limits<int>::max() /
+                                                 kPillarFeatureDim / pillar.max_points_per_pillar) {
+        throw std::invalid_argument("invalid workspace capacity for 32-bit indexing");
+    }
 
-    checkCuda(cudaMalloc((void **)&workspace.d_input_points, sizeof(PointXYZI) * workspace.max_points), "cudaMalloc d_input_points failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_valid_flags, sizeof(int) * workspace.max_points), "cudaMalloc d_valid_flags failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_prefix_sum, sizeof(int) * workspace.max_points), "cudaMalloc d_prefix_sum failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_filtered_points, sizeof(PointXYZI) * workspace.max_points), "cudaMalloc d_filtered_points failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_coords, sizeof(PillarCoord) * workspace.max_points), "cudaMalloc d_coords failed");
+    try {
+        checkCuda(cudaMalloc((void **)&workspace.d_input_points, sizeof(PointXYZI) * workspace.max_points), "cudaMalloc d_input_points failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_valid_flags, sizeof(int) * workspace.max_points), "cudaMalloc d_valid_flags failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_prefix_sum, sizeof(int) * workspace.max_points), "cudaMalloc d_prefix_sum failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_filtered_points, sizeof(PointXYZI) * workspace.max_points), "cudaMalloc d_filtered_points failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_coords, sizeof(PillarCoord) * workspace.max_points), "cudaMalloc d_coords failed");
 
-    checkCuda(cudaMalloc((void **)&workspace.d_key_to_pillar, sizeof(int) * workspace.grid_size), "cudaMalloc d_key_to_pillar failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_pillars, sizeof(PillarInfo) * workspace.max_pillars), "cudaMalloc d_pillars failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_point_to_pillar, sizeof(int) * workspace.max_points), "cudaMalloc d_point_to_pillar failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_num_pillars, sizeof(int)), "cudaMalloc d_num_pillars failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_key_to_pillar, sizeof(int) * workspace.grid_size), "cudaMalloc d_key_to_pillar failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_pillars, sizeof(PillarInfo) * workspace.max_pillars), "cudaMalloc d_pillars failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_point_to_pillar, sizeof(int) * workspace.max_points), "cudaMalloc d_point_to_pillar failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_num_pillars, sizeof(int)), "cudaMalloc d_num_pillars failed");
 
-    checkCuda(cudaMalloc((void **)&workspace.d_pillar_points, sizeof(PointXYZI) * workspace.max_points_per_pillar * workspace.max_pillars), "cudaMalloc d_pillar_points failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_raw_point_count, sizeof(int) * workspace.max_pillars), "cudaMalloc d_raw_point_count failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_pillar_point_count, sizeof(int) * workspace.max_pillars), "cudaMalloc d_pillar_point_count failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_pillar_points, sizeof(PointXYZI) * workspace.max_points_per_pillar * workspace.max_pillars), "cudaMalloc d_pillar_points failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_raw_point_count, sizeof(int) * workspace.max_pillars), "cudaMalloc d_raw_point_count failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_pillar_point_count, sizeof(int) * workspace.max_pillars), "cudaMalloc d_pillar_point_count failed");
 
-    checkCuda(cudaMalloc((void **)&workspace.d_mean_x, sizeof(float) * workspace.max_pillars), "cudaMalloc d_mean_x failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_mean_y, sizeof(float) * workspace.max_pillars), "cudaMalloc d_mean_y failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_mean_z, sizeof(float) * workspace.max_pillars), "cudaMalloc d_mean_z failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_mean_x, sizeof(float) * workspace.max_pillars), "cudaMalloc d_mean_x failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_mean_y, sizeof(float) * workspace.max_pillars), "cudaMalloc d_mean_y failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_mean_z, sizeof(float) * workspace.max_pillars), "cudaMalloc d_mean_z failed");
 
-    checkCuda(cudaMalloc((void **)&workspace.d_features, sizeof(float) * workspace.max_pillars * workspace.max_points_per_pillar * kPillarFeatureDim), "cudaMalloc d_features failed");
-    checkCuda(cudaMalloc((void **)&workspace.d_bev, sizeof(float) * workspace.grid_size * kPillarFeatureDim), "cudaMalloc d_bev failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_features, sizeof(float) * workspace.max_pillars * workspace.max_points_per_pillar * kPillarFeatureDim), "cudaMalloc d_features failed");
+        checkCuda(cudaMalloc((void **)&workspace.d_bev, sizeof(float) * workspace.grid_size * kPillarFeatureDim), "cudaMalloc d_bev failed");
+    } catch (...) {
+        destroyCudaPreprocessWorkspace(workspace);
+        throw;
+    }
 
     return workspace;
 }
