@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.18)
-project(pointpillars_preprocess LANGUAGES CXX CUDA)
+project(pointpillars_preprocess LANGUAGES CXX)
 
+include(CheckLanguage)
+
+option(POINTPILLARS_ENABLE_CUDA "Build CUDA targets when a CUDA compiler is available" ON)
+option(POINTPILLARS_BUILD_BENCHMARKS "Build benchmarks, profilers and dataset validator" ON)
 
 add_library(pointpillars_cpu STATIC
     src/kitti_reader.cpp src/cpu_range_filter.cpp src/cpu_pillar.cpp
@@ -11,16 +15,26 @@ set_target_properties(pointpillars_cpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(pointpillars_cpu PUBLIC cxx_std_17)
 target_include_directories(pointpillars_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-find_package(CUDAToolkit REQUIRED)
-add_library(pointpillars_cuda STATIC
-    src/cuda_range_filter.cu src/cuda_pillar_coord.cu src/cuda_pillar_scatter.cu
-    src/cuda_pillar_storage.cu src/cuda_feature.cu src/cuda_bev.cu
-    src/cuda_pipelinev1.cu src/cuda_pipelinev2.cu src/cuda_pipelinev3.cu
-    src/cuda_pipelinev4.cu src/cuda_workspace.cu)
-add_library(PointPillars::cuda ALIAS pointpillars_cuda)
-set_target_properties(pointpillars_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON
-    CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-target_link_libraries(pointpillars_cuda PUBLIC pointpillars_cpu CUDA::cudart)
+set(pointpillars_has_cuda OFF)
+if(POINTPILLARS_ENABLE_CUDA)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+        enable_language(CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        add_library(pointpillars_cuda STATIC
+            src/cuda_range_filter.cu src/cuda_pillar_coord.cu src/cuda_pillar_scatter.cu
+            src/cuda_pillar_storage.cu src/cuda_feature.cu src/cuda_bev.cu
+            src/cuda_pipelinev1.cu src/cuda_pipelinev2.cu src/cuda_pipelinev3.cu
+            src/cuda_pipelinev4.cu src/cuda_workspace.cu)
+        add_library(PointPillars::cuda ALIAS pointpillars_cuda)
+        set_target_properties(pointpillars_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        target_link_libraries(pointpillars_cuda PUBLIC pointpillars_cpu CUDA::cudart)
+        set(pointpillars_has_cuda ON)
+    else()
+        message(STATUS "CUDA compiler unavailable. Building CPU targets.")
+    endif()
+endif()
 
 add_executable(pointpillars_preprocess src/main.cpp)
 target_link_libraries(pointpillars_preprocess PRIVATE pointpillars_cpu)
@@ -32,19 +46,23 @@ endfunction()
 foreach(stage range_filter pillar pillar_scatter pillar_storage feature bev)
     pointpillars_test(test_cpu_${stage} test_cpu_${stage} pointpillars_cpu)
 endforeach()
-foreach(stage range_filter range_filter_prefix pillar_coord pillar_scatter
-        pillar_storage feature bev pipelinev2 pipelinev3 pipelinev4 workspace_v4)
-    pointpillars_test(test_cuda_${stage} test_cuda_${stage} pointpillars_cuda)
-endforeach()
-pointpillars_test(test_cuda_pipelinev1 test_cuda_pipeline pointpillars_cuda)
+if(pointpillars_has_cuda)
+    foreach(stage range_filter range_filter_prefix pillar_coord pillar_scatter
+            pillar_storage feature bev pipelinev2 pipelinev3 pipelinev4 workspace_v4)
+        pointpillars_test(test_cuda_${stage} test_cuda_${stage} pointpillars_cuda)
+    endforeach()
+    pointpillars_test(test_cuda_pipelinev1 test_cuda_pipeline pointpillars_cuda)
+endif()
 
-foreach(target benchmark benchmark_cuda_pipelinev1 benchmark_cuda_pipelinev2
-        benchmark_cuda_pipelinev3 benchmark_cuda_pipelinev4 benchmark_cuda_workspace_v4
-        benchmark_multi_frame profile_cuda_modular_v4 profile_cuda_pipeline_v4
-        validate_cuda_pipelinev4_kitti)
-    add_executable(${target} src/${target}.cpp)
-    target_link_libraries(${target} PRIVATE pointpillars_cuda)
-endforeach()
-add_executable(benchmark_cuda_timing src/benchmark_cuda_timing.cu)
-set_target_properties(benchmark_cuda_timing PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-target_link_libraries(benchmark_cuda_timing PRIVATE pointpillars_cuda)
+if(POINTPILLARS_BUILD_BENCHMARKS AND pointpillars_has_cuda)
+    foreach(target benchmark benchmark_cuda_pipelinev1 benchmark_cuda_pipelinev2
+            benchmark_cuda_pipelinev3 benchmark_cuda_pipelinev4 benchmark_cuda_workspace_v4
+            benchmark_multi_frame profile_cuda_modular_v4 profile_cuda_pipeline_v4
+            validate_cuda_pipelinev4_kitti)
+        add_executable(${target} src/${target}.cpp)
+        target_link_libraries(${target} PRIVATE pointpillars_cuda)
+    endforeach()
+    add_executable(benchmark_cuda_timing src/benchmark_cuda_timing.cu)
+    set_target_properties(benchmark_cuda_timing PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+    target_link_libraries(benchmark_cuda_timing PRIVATE pointpillars_cuda)
+endif()
