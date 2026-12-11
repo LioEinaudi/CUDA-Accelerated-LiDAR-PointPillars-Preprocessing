@@ -336,7 +336,7 @@ CudaPipelineSummary cudaPreprocessPipelineV4Workspace(
     if (points.empty())
         return result;
 
-    if (static_cast<int>(points.size()) > workspace.max_points) {
+    if (points.size() > static_cast<std::size_t>(workspace.max_points)) {
         throw std::runtime_error("points.size() exceeds workspace.max_points");
     }
     if (pillar.max_pillars > workspace.max_pillars ||
@@ -391,15 +391,15 @@ CudaPipelineSummary cudaPreprocessPipelineV4Workspace(
     checkCuda(cudaGetLastError(), "workspaceComputePillarCoordKernel launch failed");
     checkCuda(cudaDeviceSynchronize(), "workspaceComputePillarCoordKernel failed");
 
-    workspacePillarScatterKernel<<<filtered_blocks, threads>>>(workspace.d_coords, result.filtered_count, grid_x, grid_size, workspace.max_pillars, workspace.d_key_to_pillar, workspace.d_pillars, workspace.d_point_to_pillar, workspace.d_num_pillars);
+    workspacePillarScatterKernel<<<filtered_blocks, threads>>>(workspace.d_coords, result.filtered_count, grid_x, grid_size, pillar.max_pillars, workspace.d_key_to_pillar, workspace.d_pillars, workspace.d_point_to_pillar, workspace.d_num_pillars);
     checkCuda(cudaGetLastError(), "workspacePillarScatterKernel launch failed");
     checkCuda(cudaDeviceSynchronize(), "workspacePillarScatterKernel failed");
 
     int raw_num_pillars = 0;
     checkCuda(cudaMemcpy(&raw_num_pillars, workspace.d_num_pillars, sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy num_pillars D2H failed");
-    result.num_pillars = std::min(raw_num_pillars, workspace.max_pillars);
+    result.num_pillars = std::min(raw_num_pillars, pillar.max_pillars);
 
-    workspaceBuildPillarPointStorageKernel<<<filtered_blocks, threads>>>(workspace.d_filtered_points, workspace.d_point_to_pillar, result.filtered_count, workspace.max_points_per_pillar, workspace.d_pillar_points, workspace.d_raw_point_count, workspace.d_pillar_point_count);
+    workspaceBuildPillarPointStorageKernel<<<filtered_blocks, threads>>>(workspace.d_filtered_points, workspace.d_point_to_pillar, result.filtered_count, pillar.max_points_per_pillar, workspace.d_pillar_points, workspace.d_raw_point_count, workspace.d_pillar_point_count);
     checkCuda(cudaGetLastError(), "workspaceBuildPillarPointStorageKernel launch failed");
     checkCuda(cudaDeviceSynchronize(), "workspaceBuildPillarPointStorageKernel failed");
 
@@ -410,11 +410,11 @@ CudaPipelineSummary cudaPreprocessPipelineV4Workspace(
     }
 
     int pillar_blocks = (result.num_pillars + threads - 1) / threads;
-    workspaceComputePillarMeanKernel<<<pillar_blocks, threads>>>(workspace.d_pillar_points, workspace.d_pillar_point_count, result.num_pillars, workspace.max_points_per_pillar, workspace.d_mean_x, workspace.d_mean_y, workspace.d_mean_z);
+    workspaceComputePillarMeanKernel<<<pillar_blocks, threads>>>(workspace.d_pillar_points, workspace.d_pillar_point_count, result.num_pillars, pillar.max_points_per_pillar, workspace.d_mean_x, workspace.d_mean_y, workspace.d_mean_z);
     checkCuda(cudaGetLastError(), "workspaceComputePillarMeanKernel launch failed");
     checkCuda(cudaDeviceSynchronize(), "workspaceComputePillarMeanKernel failed");
 
-    int total_feature_points = result.num_pillars * workspace.max_points_per_pillar;
+    int total_feature_points = result.num_pillars * pillar.max_points_per_pillar;
     int feature_blocks = (total_feature_points + threads - 1) / threads;
     workspaceGeneratePillarFeatureKernel<<<feature_blocks, threads>>>(workspace.d_pillar_points, workspace.d_pillar_point_count, workspace.d_pillars, workspace.d_mean_x, workspace.d_mean_y, workspace.d_mean_z, result.num_pillars, range, pillar, workspace.d_features);
     checkCuda(cudaGetLastError(), "workspaceGeneratePillarFeatureKernel launch failed");
@@ -422,7 +422,7 @@ CudaPipelineSummary cudaPreprocessPipelineV4Workspace(
 
     int bev_total = result.num_pillars * kPillarFeatureDim;
     int bev_blocks = (bev_total + threads - 1) / threads;
-    workspaceBuildBevPseudoImageKernel<<<bev_blocks, threads>>>(workspace.d_features, workspace.d_pillars, workspace.d_pillar_point_count, result.num_pillars, workspace.max_points_per_pillar, kPillarFeatureDim, grid_y, grid_x, workspace.d_bev);
+    workspaceBuildBevPseudoImageKernel<<<bev_blocks, threads>>>(workspace.d_features, workspace.d_pillars, workspace.d_pillar_point_count, result.num_pillars, pillar.max_points_per_pillar, kPillarFeatureDim, grid_y, grid_x, workspace.d_bev);
     checkCuda(cudaGetLastError(), "workspaceBuildBevPseudoImageKernel launch failed");
     checkCuda(cudaDeviceSynchronize(), "workspaceBuildBevPseudoImageKernel failed");
 

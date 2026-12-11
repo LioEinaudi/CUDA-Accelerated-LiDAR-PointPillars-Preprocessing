@@ -38,6 +38,13 @@ int main()
         auto expected = cudaPreprocessPipelineV4(points, range, pillar);
         auto workspace = createCudaPreprocessWorkspace(static_cast<int>(points.size()), range, pillar);
         auto actual = cudaPreprocessPipelineV4Workspace(points, range, pillar, workspace);
+        PillarConfig small = pillar;
+        small.max_points_per_pillar = 1;
+        auto reduced = cudaPreprocessPipelineV4Workspace(points, range, small, workspace);
+        assert(reduced.num_pillars == 2 && reduced.stored_points == 2);
+        small.max_pillars = 1;
+        reduced = cudaPreprocessPipelineV4Workspace(points, range, small, workspace);
+        assert(reduced.num_pillars == 1 && reduced.stored_points == 1);
         destroyCudaPreprocessWorkspace(workspace);
 
         assert(actual.filtered_count == expected.filtered_count);
