@@ -4,7 +4,7 @@ A C++17 library and CLI for turning XYZI LiDAR frames into nine-channel, mean-po
 
 ## Fused BEV performance
 
-Measured on an RTX 4060 Laptop GPU with CUDA 13.1, a Release build targeting SM 89, and 200 timed calls after warmup. The same 120,000-point frame produced 17,353 filtered points, 16,645 pillars and 17,353 stored points with a 20,000-pillar cap.
+Measured on an RTX 4060 Laptop GPU with CUDA 13.1, a Release build targeting SM 89, and 200 timed calls after warmup. Evaluated on a 120,000-point KITTI frame (`data/000000.bin`), which produced 17,353 filtered points, 16,645 pillars and 17,353 stored points with a 20,000-pillar cap.
 
 | Path | Mean (ms) | P50 (ms) | P95 (ms) |
 | --- | ---: | ---: | ---: |
@@ -86,11 +86,12 @@ Dense BEV Tensor        [9, 496, 432]                       Contiguous [C, H, W]
    - **CUDA**: Implements two variants—an **atomic compaction** kernel (`atomicAdd` on a global counter, unordered output) and an **order-preserving stream compaction** path (`markValidKernel` → `thrust::exclusive_scan` → `scatterValidKernel`). The prefix-sum variant preserves deterministic input ordering and is used throughout the main benchmarks and GPU-resident pipelines.
 
 2. **Pillar Coordinate Mapping (`cpu_pillar.cpp` / `cuda_pillar_coord.cu`)**
-   - Computes discrete BEV indices `pillar_x = floorf((x - min_x) / voxel_x)` and `pillar_y = floorf((y - min_y) / voxel_y)`.
+   - `getPillarGrid` validates range/voxel/capacity parameters and computes BEV dimensions (including partial XY cells at the upper edge).
+   - For in-range points, both CPU and CUDA share `PillarGrid::locate()`, projecting `(x - min_x) / voxel_x` and `(y - min_y) / voxel_y` with upper-edge clamping (`width - 1`, `height - 1`) so floating-point rounding near exclusive bounds never produces out-of-range indices.
    - Maps `1 CUDA thread → 1 filtered point` with direct coalesced writes (`M` inputs → `M` coordinates, no atomics required).
 
 3. **Pillar Scatter (`cpu_pillar_scatter.cpp` / `cuda_pillar_scatter.cu`)**
-   - **CPU**: Hashes `key = pillar_y * grid_x + pillar_x` via `std::unordered_map<int, int>` to assign sequential pillar indices.
+   - **CPU**: Validates XY bounds, hashes `key = pillar_y * grid_x + pillar_x` via `std::unordered_map<int, int>`, enforces `max_pillars` in input order, and marks excluded points with `-1` so downstream storage skips them safely.
    - **CUDA**: Uses a dense BEV lookup table `d_key_to_pillar[grid_y * grid_x]` initialized to `-1` with a 3-state synchronization protocol:
      - `atomicCAS(&key_to_pillar[key], -1, -2)` claims exclusive ownership of a newly touched grid cell (`-2` = reservation in progress).
      - The winning thread allocates `pillar_index = atomicAdd(num_pillars, 1)`, initializes `pillars[pillar_index]`, issues `__threadfence()`, and publishes the index via `atomicExch`.
@@ -210,7 +211,7 @@ cmake --build build/cpu -j
 cmake --install build/cpu --prefix "$PWD/build/install-cpu"
 ```
 
-Use `-DBUILD_TESTING=OFF -DPOINTPILLARS_BUILD_BENCHMARKS=OFF` for a library and CLI build. Tests generate their own inputs. Release test targets keep assertions enabled.
+Use `-DBUILD_TESTING=OFF -DPOINTPILLARS_BUILD_BENCHMARKS=OFF` for a library and CLI build. Tests generate their own inputs. Release test targets keep assertions enabled, and `ctest` marks CUDA tests as skipped when no CUDA device or driver is available.
 
 ### Process a frame
 
@@ -271,7 +272,7 @@ To run full-frame numerical BEV validation on a KITTI `.bin` point cloud (`float
 python3 make_data.py
 ./build/benchmark_multi_frame data/synthetic
 
-# 4. Nsight Systems timeline capture
+# 4. Nsight Systems timeline capture (benchmark_cuda_workspace_v4 runs V4, Workspace V4, CPU check, and fused BEV paths)
 mkdir -p results/nsight
 nsys profile -o results/nsight/profile_cuda_modular_v4 ./build/profile_cuda_modular_v4 data/000000.bin 5
 nsys profile -o results/nsight/profile_cuda_pipeline_v4 ./build/profile_cuda_pipeline_v4 data/000000.bin 5
@@ -284,7 +285,8 @@ nsys profile -o results/nsight/benchmark_cuda_workspace_v4 ./build/benchmark_cud
 
 ```text
 .
-├── CMakeLists.txt                       # Build definitions for CPU/CUDA operators, tests, benchmarks, and profilers
+├── CMakeLists.txt                       # Build, CTest, and install definitions for CPU/CUDA libraries, CLI, tests, and benchmarks
+├── PointPillarsConfig.cmake.in          # CMake package config template exporting PointPillars::cpu and PointPillars::cuda
 ├── make_data.py                         # Zero-dependency generator for 10-frame synthetic KITTI workload gradients
 ├── include/
 │   ├── point.hpp                        # PointXYZI data structure
@@ -320,8 +322,10 @@ nsys profile -o results/nsight/benchmark_cuda_workspace_v4 ./build/benchmark_cud
 │   └── validate_cuda_pipelinev4_kitti.cpp # Full-frame numerical CPU vs. GPU BEV validator
 └── tests/
     ├── test_cpu_*.cpp                   # Deterministic unit tests for every CPU stage
+    ├── test_bev_pipeline.cpp            # End-to-end deterministic CPU BEV & grid boundary/validation tests
     ├── test_cuda_*.cpp                  # Operator-level CUDA correctness tests against CPU reference
-    └── test_cuda_pipeline*.cpp / workspace_v4.cpp # End-to-end pipeline & workspace correctness tests
+    ├── test_cuda_bev_processor.cpp      # End-to-end stream-bound CUDA fused BEV tests (host, device, sparse clear)
+    └── test_cuda_pipeline*.cpp / workspace_v4.cpp # End-to-end V1-V4 pipeline & workspace correctness tests
 ```
 
 *(Note: Local point clouds under `data/` and profiling reports under `results/` are git-ignored by default.)*
