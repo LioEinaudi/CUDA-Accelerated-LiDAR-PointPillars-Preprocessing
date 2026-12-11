@@ -30,7 +30,7 @@ if(POINTPILLARS_ENABLE_CUDA)
             src/cuda_range_filter.cu src/cuda_pillar_coord.cu src/cuda_pillar_scatter.cu
             src/cuda_pillar_storage.cu src/cuda_feature.cu src/cuda_bev.cu
             src/cuda_pipelinev1.cu src/cuda_pipelinev2.cu src/cuda_pipelinev3.cu
-            src/cuda_pipelinev4.cu src/cuda_workspace.cu)
+            src/cuda_pipelinev4.cu src/cuda_workspace.cu src/cuda_bev_processor.cu)
         add_library(PointPillars::cuda ALIAS pointpillars_cuda)
         set_target_properties(pointpillars_cuda PROPERTIES EXPORT_NAME cuda POSITION_INDEPENDENT_CODE ON
             CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
@@ -65,7 +65,7 @@ if(BUILD_TESTING)
     pointpillars_test(test_bev_pipeline test_bev_pipeline pointpillars_cpu)
     if(pointpillars_has_cuda)
         foreach(stage range_filter range_filter_prefix pillar_coord pillar_scatter
-                pillar_storage feature bev pipelinev2 pipelinev3 pipelinev4 workspace_v4)
+                pillar_storage feature bev pipelinev2 pipelinev3 pipelinev4 workspace_v4 bev_processor)
             pointpillars_test(test_cuda_${stage} test_cuda_${stage} pointpillars_cuda)
         endforeach()
         pointpillars_test(test_cuda_pipelinev1 test_cuda_pipeline pointpillars_cuda)
