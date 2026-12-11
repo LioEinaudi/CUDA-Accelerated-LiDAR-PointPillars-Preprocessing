@@ -1,0 +1,12 @@
+@PACKAGE_INIT@
+include("${CMAKE_CURRENT_LIST_DIR}/PointPillarsCpuTargets.cmake")
+set(PointPillars_cpu_FOUND TRUE)
+set(PointPillars_cuda_FOUND FALSE)
+if(@pointpillars_has_cuda@ AND (NOT PointPillars_FIND_COMPONENTS OR "cuda" IN_LIST PointPillars_FIND_COMPONENTS))
+    find_package(CUDAToolkit QUIET)
+    if(CUDAToolkit_FOUND)
+        include("${CMAKE_CURRENT_LIST_DIR}/PointPillarsCudaTargets.cmake")
+        set(PointPillars_cuda_FOUND TRUE)
+    endif()
+endif()
+check_required_components(PointPillars)
