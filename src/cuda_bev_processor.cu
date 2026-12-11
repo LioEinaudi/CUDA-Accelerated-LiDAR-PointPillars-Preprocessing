@@ -119,7 +119,6 @@ struct CudaBevProcessor::Impl {
     cudaStream_t stream;
     DeviceBuffer<PointXYZI> upload;
     DeviceBuffer<int> keys, sorted_keys, indices, sorted_indices;
-    DeviceBuffer<int> cell_heads, cell_ranks;
     DeviceBuffer<unsigned char> scratch;
     DeviceBuffer<float> bev;
     DeviceBuffer<PreprocessSummary> counters;
@@ -139,14 +138,12 @@ struct CudaBevProcessor::Impl {
         sorted_keys.allocate(capacity);
         indices.allocate(capacity);
         sorted_indices.allocate(capacity);
-        cell_heads.allocate(capacity);
-        cell_ranks.allocate(capacity);
         if (capacity) {
             std::size_t sort_bytes = 0, scan_bytes = 0;
             cub::DoubleBuffer<int> cell_keys(keys.get(), sorted_keys.get());
             cub::DoubleBuffer<int> order(indices.get(), sorted_indices.get());
             sort(nullptr, sort_bytes, cell_keys, order, static_cast<int>(capacity));
-            scan(nullptr, scan_bytes, cell_heads.get(), cell_ranks.get(), static_cast<int>(capacity));
+            scan(nullptr, scan_bytes, keys.get(), indices.get(), static_cast<int>(capacity));
             scratch_size = std::max({sort_bytes, scan_bytes, std::size_t{1}});
             scratch.allocate(scratch_size);
         }
@@ -183,8 +180,9 @@ struct CudaBevProcessor::Impl {
         cub::DoubleBuffer<int> order(indices.get(), sorted_indices.get());
         auto bytes = scratch_size;
         sort(scratch.get(), bytes, cell_keys, order, n);
-        int* heads = cell_heads.get();
-        int* ranks = cell_ranks.get();
+        // Reuse the inactive sort buffers for flags and first-seen ranks.
+        int* heads = cell_keys.Alternate();
+        int* ranks = order.Alternate();
         markCellHeads<<<blocks, threads, 0, stream>>>(cell_keys.Current(), order.Current(), n, area,
                                                      heads, counters.get());
         check(cudaGetLastError(), "mark cell heads");
